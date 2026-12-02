@@ -1,0 +1,31 @@
+# Opening Lab — crawl rules.
+#
+# The public surface is the front page, sign in, registration and the two legal
+# documents, and that is what the sitemap lists. Everything behind the session
+# cookie (/dashboard, /drill, …) is either an empty shell for an anonymous
+# crawler or a redirect to /login, so it is disallowed rather than indexed as a
+# soft 404. The API is JSON, never a document, and is disallowed outright.
+#
+# __SITE_URL__ is substituted at build time by vite.config.ts (from
+# VITE_SITE_URL). Do not edit the built copy in dist/ — edit this file.
+
+User-agent: *
+Allow: /$
+Allow: /login
+Allow: /register
+Allow: /terms
+Allow: /privacy
+Allow: /og-image.png
+Allow: /manifest.webmanifest
+Allow: /icons/
+Allow: /pieces/
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /drill
+Disallow: /settings
+Disallow: /account
+Disallow: /admin/
+Disallow: /insights
+Disallow: /requests
+
+Sitemap: __SITE_URL__/sitemap.xml

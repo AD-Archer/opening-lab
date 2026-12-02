@@ -1,0 +1,19 @@
+# deps
+node_modules/
+
+# build
+dist/
+*.local
+
+# database — yours, never commit it
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# research scratch
+.research/
+
+# editor / os
+.DS_Store
+*.swp

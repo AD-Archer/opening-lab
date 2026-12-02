@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!--
+      The head is written for two readers: a person who lands here from a search
+      result, and a crawler that never runs the bundle. Everything absolute uses
+      the __SITE_URL__ token, which vite.config.ts replaces at build time from
+      VITE_SITE_URL (default: the current deployment). Nothing below hardcodes a
+      host a self-hoster would have to hunt down.
+    -->
+    <title>Opening Lab — drill chess openings, then find your real gaps</title>
+    <meta
+      name="description"
+      content="Drill chess openings with spaced repetition, import your chess.com and Lichess games, and find the lines your real games actually reach. Free forever."
+    />
+    <meta name="robots" content="index,follow" />
+    <meta name="author" content="Opening Lab" />
+    <link rel="canonical" href="__SITE_URL__/" />
+
+    <meta name="theme-color" content="#EFEEE9" />
+    <meta name="color-scheme" content="light" />
+    <meta name="application-name" content="Opening Lab" />
+    <meta name="apple-mobile-web-app-title" content="Opening Lab" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+
+    <link rel="icon" type="image/svg+xml" href="/pieces/wN.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+
+    <!-- Social cards. Absolute URLs, because crawlers do not resolve relative ones. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Opening Lab" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content="Opening Lab — drill chess openings, then find your real gaps" />
+    <meta
+      property="og:description"
+      content="Spaced repetition for the first twelve moves of your openings, plus a reading of your real chess.com and Lichess games. Free forever."
+    />
+    <meta property="og:url" content="__SITE_URL__/" />
+    <meta property="og:image" content="__SITE_URL__/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Opening Lab — a paper-white card with a wood-framed chess board, the wordmark Opening Lab and the line Free forever."
+    />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Opening Lab — drill chess openings, then find your real gaps" />
+    <meta
+      name="twitter:description"
+      content="Spaced repetition for the first twelve moves of your openings, plus a reading of your real chess.com and Lichess games. Free forever."
+    />
+    <meta name="twitter:image" content="__SITE_URL__/og-image.png" />
+    <meta
+      name="twitter:image:alt"
+      content="Opening Lab — a paper-white card with a wood-framed chess board, the wordmark Opening Lab and the line Free forever."
+    />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,300..700;1,6..72,300..600&family=Archivo:wght@400..600&display=swap"
+    />
+
+    <!--
+      Structured data lives here, not in the bundle, so it survives a crawler
+      that does not execute JavaScript. This describes the product itself, which
+      is the same on every route, so one block is enough.
+
+      No WebSite/SearchAction: the only search in the app is the library filter
+      behind sign-in, and it has no public, URL-addressable result page. Claiming
+      a site search that a crawler cannot reach would be a false claim.
+    -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "__SITE_URL__/#website",
+            "url": "__SITE_URL__/",
+            "name": "Opening Lab",
+            "inLanguage": "en",
+            "description": "A chess opening trainer that drills the first twelve moves of your repertoire and then reads your real games to find the gaps."
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "__SITE_URL__/#app",
+            "name": "Opening Lab",
+            "url": "__SITE_URL__/",
+            "applicationCategory": "GameApplication",
+            "applicationSubCategory": "Chess opening trainer",
+            "operatingSystem": "Web browser (any)",
+            "browserRequirements": "Requires JavaScript. Passkeys need HTTPS.",
+            "inLanguage": "en",
+            "description": "Opening Lab turns the first moves of your chess openings into spaced-repetition cards, then compares what you drill against the openings your chess.com and Lichess games actually reach. Fourteen openings, 283 positions, and a plain count of where your games leave your book.",
+            "isAccessibleForFree": true,
+            "featureList": [
+              "Spaced repetition for individual opening positions",
+              "Import games from chess.com and Lichess, or paste a PGN",
+              "See which openings you actually face and how often",
+              "Find where your real games leave your drilled lines",
+              "Theory and a plain explanation for every move"
+            ],
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD",
+              "description": "Free to use, free forever. No trial, no paid tier, no account limits."
+            }
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
