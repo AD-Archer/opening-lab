@@ -1,0 +1,55 @@
+# Dependency updates, batched and delayed.
+#
+# Patch and minor updates arrive as one grouped PR per ecosystem and merge on
+# their own once CI passes (.github/workflows/dependabot-automerge.yml). Majors
+# come one per PR and wait for a person.
+#
+# cooldown: an update is not proposed until the release is a week old, so a
+# hijacked or broken publish has time to be caught and pulled before it lands.
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
+
+  # Base image. Node majors move LTS lines (and odd majors are not LTS), so they
+  # are left to a person.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    ignore:
+      - dependency-name: node
+        update-types: [version-update:semver-major]
+
+  # A Postgres major cannot open the previous major's data directory: bumping
+  # 17 to 18 on a running install needs a dump and restore, never a tag change.
+  - package-ecosystem: docker-compose
+    directories: [/, /selfhost]
+    schedule:
+      interval: weekly
+      day: monday
+    ignore:
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]

@@ -6,12 +6,16 @@
 // anonymous visitor, then proves two accounts cannot see each other's data.
 // Exits non-zero if any expectation fails.
 //   DESTRUCTIVE=1 node scripts/verify-api.mjs   # wipe the dev database first
+//   OFFLINE=1 node scripts/verify-api.mjs       # skip the live lichess import (CI)
 //
 // Without DESTRUCTIVE the run still works, but the "first account is admin"
 // checks are skipped because the database may already have an admin.
 const BASE = (process.argv[2] ?? 'http://127.0.0.1:8787').replace(/\/$/, '')
 const API = `${BASE}/api`
 const DESTRUCTIVE = process.env.DESTRUCTIVE === '1'
+// The live import talks to lichess. CI skips it so an outage or a rate limit on
+// a shared runner cannot block a dependency update; the PGN import still runs.
+const OFFLINE = process.env.OFFLINE === '1'
 
 /** Dev-only: empty every table so "first user is admin" is deterministic. */
 async function resetDatabase() {
@@ -414,24 +418,27 @@ async function main() {
     const sync0 = await A.get('/sync')
     record('GET  /sync (empty)', '200 {syncs:[]}', `${sync0.status} ${JSON.stringify(sync0.data)}`, sync0.status === 200 && Array.isArray(sync0.data?.syncs))
 
-    // A real lichess import, per user.
-    const imp = await A.post('/sync', { source: 'lichess', username: 'thibault', max: 5 })
-    const okImp = imp.status === 200 && imp.data?.ok === true && imp.data?.imported + imp.data?.skipped === 5
-    record('POST /sync (lichess thibault, max=5)', '200 imported+skipped=5', `${imp.status} ${JSON.stringify(imp.data)}`, okImp)
+    if (!OFFLINE) {
+      // A real lichess import, per user.
+      const imp = await A.post('/sync', { source: 'lichess', username: 'thibault', max: 5 })
+      const okImp = imp.status === 200 && imp.data?.ok === true && imp.data?.imported + imp.data?.skipped === 5
+      record('POST /sync (lichess thibault, max=5)', '200 imported+skipped=5', `${imp.status} ${JSON.stringify(imp.data)}`, okImp)
 
-    const g2 = await A.get('/games?limit=5')
-    const okG = g2.status === 200 && g2.data?.length === 5 && g2.data[0]?.openingName !== undefined && Array.isArray(g2.data[0]?.moves)
-    record('GET  /games?limit=5 (after import)', '200 5 games with moves[]', `${g2.status} n=${g2.data?.length} first=${g2.data?.[0]?.white}-${g2.data?.[0]?.black} ${g2.data?.[0]?.eco}`, okG)
+      const g2 = await A.get('/games?limit=5')
+      const okG = g2.status === 200 && g2.data?.length === 5 && g2.data[0]?.openingName !== undefined && Array.isArray(g2.data[0]?.moves)
+      record('GET  /games?limit=5 (after import)', '200 5 games with moves[]', `${g2.status} n=${g2.data?.length} first=${g2.data?.[0]?.white}-${g2.data?.[0]?.black} ${g2.data?.[0]?.eco}`, okG)
 
-    const o = await A.get('/stats/openings')
-    record('GET  /stats/openings (after import)', '200 rows', `${o.status} n=${o.data?.length}`, o.status === 200 && o.data?.length > 0)
+      const o = await A.get('/stats/openings')
+      record('GET  /stats/openings (after import)', '200 rows', `${o.status} n=${o.data?.length}`, o.status === 200 && o.data?.length > 0)
 
-    const sync1 = await A.get('/sync')
-    record('GET  /sync (after import)', '200 1 row', `${sync1.status} ${JSON.stringify(sync1.data?.syncs?.[0])}`, sync1.status === 200 && sync1.data?.syncs?.length === 1)
+      const sync1 = await A.get('/sync')
+      record('GET  /sync (after import)', '200 1 row', `${sync1.status} ${JSON.stringify(sync1.data?.syncs?.[0])}`, sync1.status === 200 && sync1.data?.syncs?.length === 1)
 
-    // Re-import is a no-op.
-    const again = await A.post('/sync', { source: 'lichess', username: 'thibault', max: 5 })
-    record('POST /sync (repeat import is idempotent)', '200 imported=0', `${again.status} ${JSON.stringify(again.data)}`, again.status === 200 && again.data?.imported === 0)
+      // Re-import is a no-op.
+      const again = await A.post('/sync', { source: 'lichess', username: 'thibault', max: 5 })
+      record('POST /sync (repeat import is idempotent)', '200 imported=0', `${again.status} ${JSON.stringify(again.data)}`, again.status === 200 && again.data?.imported === 0)
+
+    }
 
     const pgn = `[Event "Test"]\n[Site "https://lichess.org/abcd1234"]\n[White "ada"]\n[Black "opponent"]\n[Result "1-0"]\n[UTCDate "2024.01.02"]\n[UTCTime "10:00:00"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 1-0\n`
     const p = await A.post('/sync/pgn', { pgn, username: 'ada', source: 'lichess' })
@@ -563,7 +570,7 @@ async function main() {
       'A and B see disjoint game sets',
       'A has 5 lichess games, B has 2 pgn games, zero overlap',
       `A=${aGames.data?.length} B=${bGames2.data?.length} shared=${overlap.length}`,
-      overlap.length === 0 && aGames.data?.length >= 5 && bGames2.data?.length === 2,
+      overlap.length === 0 && aGames.data?.length >= (OFFLINE ? 1 : 5) && bGames2.data?.length === 2,
     )
 
     // Cross-user read attempt: fetch one of A's game ids as B.

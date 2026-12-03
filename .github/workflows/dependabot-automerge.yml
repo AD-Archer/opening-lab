@@ -1,0 +1,36 @@
+# Queue Dependabot's patch and minor PRs for auto-merge.
+#
+# This only *queues* the merge. GitHub performs it once the required checks on
+# main (check, api, image from ci.yml) pass, so a red CI keeps the update out.
+# That depends on two repository settings: "Allow auto-merge", and branch
+# protection on main requiring those checks. Without the protection rule, a
+# queued merge happens immediately.
+#
+# Majors are left open for a person to read.
+
+name: Dependabot auto-merge
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Queue patch and minor updates
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
+          steps.meta.outputs.update-type == 'version-update:semver-minor'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
