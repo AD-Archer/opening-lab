@@ -92,7 +92,7 @@ const DEFAULT_SETTINGS: Settings = {
   chesscomUsername: '',
   lichessUsername: '',
   soundOn: true,
-  boardTheme: 'slate',
+  boardTheme: 'green',
   showCoordinates: true,
 }
 

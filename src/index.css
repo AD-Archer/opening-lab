@@ -63,8 +63,9 @@
 
 :root {
   color-scheme: light;
-  --board-light: #e7cfab;
-  --board-dark: #9c6b44;
+  /* green is the default theme; these hold until the setting is applied */
+  --board-light: #efebdd;
+  --board-dark: #5f7f52;
   --board-frame: #6b4a33;
   --board-coord: #6b4a33;
 }

@@ -534,7 +534,7 @@ export const Board = ({
                     {markSquare === square && (
                       <span
                         data-mark=""
-                        className="pointer-events-none absolute inset-0 bg-forest/20 shadow-[inset_0_0_0_4px_var(--color-forest)] motion-safe:animate-pulse"
+                        className="pointer-events-none absolute inset-0 bg-white/25 shadow-[inset_0_0_0_3px_rgba(255,255,255,0.9),inset_0_0_0_6px_var(--color-forest)] motion-safe:animate-pulse"
                       />
                     )}
 
