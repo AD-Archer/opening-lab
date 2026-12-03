@@ -158,8 +158,16 @@ export function parseCookies(header) {
   return out
 }
 
-/** True when cookies must carry the Secure flag. */
+/**
+ * True when cookies must carry the Secure flag.
+ *
+ * COOKIE_SECURE=0 is the escape hatch for a home server reached over plain
+ * http on a LAN address: browsers drop a Secure cookie there, so login would
+ * silently fail. COOKIE_SECURE=1 forces it on. Unset keeps the default.
+ */
 export function cookieIsSecure() {
+  if (process.env.COOKIE_SECURE === '0') return false
+  if (process.env.COOKIE_SECURE === '1') return true
   return process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY === '1'
 }
 

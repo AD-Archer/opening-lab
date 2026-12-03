@@ -19,7 +19,12 @@
 
 # ---------------------------------------------------------------- build stage
 
-FROM node:24-alpine AS build
+# The build stage runs on the machine doing the build, whatever platform the
+# image is for. Its output is platform-independent: the SPA is static files and
+# every production dependency is plain JavaScript (pg without pg-native), so the
+# pruned node_modules runs unchanged on arm64. Only the runtime stage below is
+# built per platform, which keeps a multi-arch build out of slow emulation.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 
 WORKDIR /app
 

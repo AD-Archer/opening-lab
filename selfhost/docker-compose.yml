@@ -1,0 +1,40 @@
+# Opening Lab on a home server, from the published image.
+# Put this file in an empty folder next to a .env holding POSTGRES_PASSWORD,
+# then run `docker compose up -d`. The app is on port 8787.
+name: opening-lab
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: opening_lab
+      POSTGRES_USER: opening_lab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U opening_lab -d opening_lab -h 127.0.0.1']
+      interval: 5s
+      retries: 12
+
+  app:
+    image: ghcr.io/ad-archer/opening-lab:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://opening_lab:${POSTGRES_PASSWORD}@db:5432/opening_lab
+      COOKIE_SECURE: ${COOKIE_SECURE:-}         # 0 for plain http on a LAN address
+      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+      WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-http://localhost:8787}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+    ports:
+      - '${APP_PORT:-8787}:8787'
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  pgdata:
