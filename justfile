@@ -35,6 +35,10 @@ build:
 check-openings:
     @node --experimental-strip-types scripts/verify-openings.mjs
 
+# Verify the hand-written drill clues (every position covered, no move given away)
+check-clues:
+    @node --experimental-strip-types scripts/verify-clues.mjs
+
 # TypeScript check
 typecheck:
     @npx tsc --noEmit

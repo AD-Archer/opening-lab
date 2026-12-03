@@ -46,6 +46,15 @@ const text = (v: unknown): string | null =>
 const listOf = (v: unknown): string[] =>
   Array.isArray(v) ? v.map((x) => text(x)).filter((x): x is string => x !== null) : []
 
+type DetailTab = 'moves' | 'theory' | 'about' | 'progress'
+
+const DETAIL_TABS: { id: DetailTab; label: string }[] = [
+  { id: 'moves', label: 'Moves' },
+  { id: 'theory', label: 'Theory' },
+  { id: 'about', label: 'About' },
+  { id: 'progress', label: 'Progress' },
+]
+
 export default function OpeningDetail() {
   const { id } = useParams<{ id: string }>()
   const { cards, settings, reset } = useApp()
@@ -57,6 +66,8 @@ export default function OpeningDetail() {
   const [resetting, setResetting] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [tab, setTab] = useState<DetailTab>('moves')
+  const tabsId = useId()
 
   // A different opening means a different board.
   useEffect(() => {
@@ -185,6 +196,18 @@ export default function OpeningDetail() {
     }
   }
 
+  // Arrow keys move between tabs, as the ARIA tabs pattern expects.
+  const onTabKey = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    e.preventDefault()
+    e.stopPropagation()
+    const i = DETAIL_TABS.findIndex((t) => t.id === tab)
+    const step = e.key === 'ArrowRight' ? 1 : -1
+    const next = DETAIL_TABS[(i + step + DETAIL_TABS.length) % DETAIL_TABS.length]
+    setTab(next.id)
+    document.getElementById(`${tabsId}-${next.id}-tab`)?.focus()
+  }
+
   const selectedSan = path.length > 0 ? path[path.length - 1] : undefined
   const selectedPly = path.length - 1
   const lineCount = opening.lines.length
@@ -291,122 +314,164 @@ export default function OpeningDetail() {
         </div>
 
         {/* -------------------------------------------------- the document */}
-        <div className="flex min-w-0 flex-col gap-10">
-          <TheoryPanel
-            opening={opening}
-            ply={path.length > 0 ? selectedPly : undefined}
-            san={selectedSan}
-          />
+        {/* One section at a time: the board stays in view instead of being
+            scrolled past on the way to the progress numbers. */}
+        <div className="flex min-w-0 flex-col">
+          <div
+            role="tablist"
+            aria-label="Opening sections"
+            className="flex flex-wrap items-baseline gap-x-5 gap-y-1 border-b border-rule-2"
+          >
+            {DETAIL_TABS.map((t) => {
+              const active = tab === t.id
+              return (
+                <button
+                  key={t.id}
+                  id={`${tabsId}-${t.id}-tab`}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-controls={`${tabsId}-${t.id}`}
+                  tabIndex={active ? 0 : -1}
+                  onClick={() => setTab(t.id)}
+                  onKeyDown={onTabKey}
+                  className={`-mb-px min-h-10 cursor-pointer border-b-2 font-sans text-[13.5px] transition-colors ${
+                    active ? 'border-forest text-forest' : 'border-transparent text-ink-3 hover:text-ink'
+                  }`}
+                >
+                  {t.label}
+                  {t.id === 'progress' && due > 0 && (
+                    <span className="ml-1.5 font-serif text-[12.5px] text-ink-4 tabular-nums">{due} due</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
 
-          <section>
-            <SectionTitle
-              hint="Click any move to jump to that position."
-              action={
-                <span className="font-serif text-[12.5px] text-ink-3 tabular-nums">
-                  {path.length} of {depth}
-                </span>
-              }
-            >
-              The repertoire
-            </SectionTitle>
+          <div
+            id={`${tabsId}-${tab}`}
+            role="tabpanel"
+            aria-labelledby={`${tabsId}-${tab}-tab`}
+            className="flex min-w-0 flex-col gap-10 pt-5"
+          >
+            {tab === 'moves' && (
+              <section>
+                <div className="mb-3 flex items-baseline gap-3">
+                  <p className="font-serif text-[13px] leading-normal text-ink-3 italic">
+                    Click any move to jump to that position.
+                  </p>
+                  <span className="ml-auto shrink-0 font-serif text-[12.5px] text-ink-3 tabular-nums">
+                    {path.length} of {depth}
+                  </span>
+                </div>
 
-            {siblings.all.length > 1 && (
-              <div className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-y border-rule py-2">
-                <span className="diagram-caption">Alternatives here</span>
-                {siblings.all.map((san) => {
-                  const on = san === path[path.length - 1]
-                  return (
-                    <button
-                      key={san}
-                      type="button"
-                      onClick={() => setPath((p) => [...p.slice(0, -1), san])}
-                      aria-pressed={on}
-                      className={`notation cursor-pointer border-b-2 text-[14.5px] ${
-                        on
-                          ? 'border-forest font-semibold text-forest'
-                          : 'border-transparent text-ink-2 hover:text-ink'
-                      }`}
-                    >
-                      {san}
+                {siblings.all.length > 1 && (
+                  <div className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-y border-rule py-2">
+                    <span className="diagram-caption">Alternatives here</span>
+                    {siblings.all.map((san) => {
+                      const on = san === path[path.length - 1]
+                      return (
+                        <button
+                          key={san}
+                          type="button"
+                          onClick={() => setPath((p) => [...p.slice(0, -1), san])}
+                          aria-pressed={on}
+                          className={`notation cursor-pointer border-b-2 text-[14.5px] ${
+                            on
+                              ? 'border-forest font-semibold text-forest'
+                              : 'border-transparent text-ink-2 hover:text-ink'
+                          }`}
+                        >
+                          {san}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+
+                <div className="max-h-[min(52vh,560px)] overflow-y-auto border-y border-rule pr-1">
+                  <LineTree lines={lines} selectedPath={path} onSelect={(next) => setPath(next)} />
+                </div>
+
+                {selectedSan && (
+                  <MoveTheory
+                    className="mt-4"
+                    openingId={opening.id}
+                    ply={selectedPly}
+                    san={selectedSan}
+                  />
+                )}
+              </section>
+            )}
+
+            {tab === 'theory' && <TheoryPanel opening={opening} />}
+
+            {tab === 'about' && (
+              <>
+                <OpeningGuide opening={opening} depth={depth} />
+                <PrinciplesGlossary />
+              </>
+            )}
+
+            {tab === 'progress' && (
+              <>
+                <section>
+                  <div className="mb-4 flex items-baseline gap-3">
+                    <p className="font-serif text-[13px] leading-normal text-ink-3 italic">
+                      The scheduler keeps this opening moving.
+                    </p>
+                    <span className="ml-auto shrink-0 font-serif text-[14px] text-ink-3 tabular-nums">
+                      {mastery}%
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-4">
+                    <Stat label="Cards" value={openingCards.length} sub={`${lineCount} lines`} />
+                    <Stat
+                      label="Due now"
+                      value={due}
+                      sub={due === 0 ? 'all clear' : 'ready to drill'}
+                      tone={due > 0 ? 'accent' : 'good'}
+                    />
+                    <Stat
+                      label="Mastery"
+                      value={`${mastery}%`}
+                      sub={`${mature} mature`}
+                      tone={mastery >= 60 ? 'good' : 'neutral'}
+                    />
+                  </div>
+                  <div className="mt-4">
+                    <Progress value={mastery} tone={mastery >= 60 ? 'good' : 'accent'} />
+                  </div>
+                  {opening.tags.length > 0 && (
+                    <p className="mt-3 font-serif text-[13px] text-ink-4 italic">{opening.tags.join(', ')}</p>
+                  )}
+                </section>
+
+                <YourGames opening={opening} />
+
+                <section className="flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-rule-2 pt-4">
+                  <p className="min-w-0 flex-1 basis-56 font-serif text-[13px] leading-normal text-ink-3">
+                    Reset progress clears scheduling for this opening only. The review history log is kept.
+                  </p>
+                  {confirmReset ? (
+                    <div className="flex items-center gap-2">
+                      <button type="button" onClick={doReset} disabled={resetting} className="btn-danger">
+                        {resetting ? 'Resetting…' : 'Yes, reset'}
+                      </button>
+                      <button type="button" onClick={() => setConfirmReset(false)} className="btn-quiet">
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="button" onClick={() => setConfirmReset(true)} className="btn-danger">
+                      Reset progress
                     </button>
-                  )
-                })}
-              </div>
+                  )}
+                </section>
+              </>
             )}
-
-            <div className="max-h-[min(52vh,560px)] overflow-y-auto border-y border-rule pr-1">
-              <LineTree lines={lines} selectedPath={path} onSelect={(next) => setPath(next)} />
-            </div>
-
-            {selectedSan && (
-              <MoveTheory
-                className="mt-4"
-                openingId={opening.id}
-                ply={selectedPly}
-                san={selectedSan}
-              />
-            )}
-          </section>
-
-          <OpeningGuide opening={opening} depth={depth} />
-
-          <PrinciplesGlossary />
-
-          <YourGames opening={opening} />
-
-          <section className="border-t border-rule-2 pt-4">
-            <SectionTitle
-              hint="Where you are with this opening. The scheduler keeps it moving."
-              action={
-                <span className="font-serif text-[14px] text-ink-3 tabular-nums">{mastery}%</span>
-              }
-            >
-              Your progress
-            </SectionTitle>
-
-            <div className="grid grid-cols-3 gap-4">
-              <Stat label="Cards" value={openingCards.length} sub={`${lineCount} lines`} />
-              <Stat
-                label="Due now"
-                value={due}
-                sub={due === 0 ? 'all clear' : 'ready to drill'}
-                tone={due > 0 ? 'accent' : 'good'}
-              />
-              <Stat
-                label="Mastery"
-                value={`${mastery}%`}
-                sub={`${mature} mature`}
-                tone={mastery >= 60 ? 'good' : 'neutral'}
-              />
-            </div>
-            <div className="mt-4">
-              <Progress value={mastery} tone={mastery >= 60 ? 'good' : 'accent'} />
-            </div>
-            {opening.tags.length > 0 && (
-              <p className="mt-3 font-serif text-[13px] text-ink-4 italic">{opening.tags.join(', ')}</p>
-            )}
-          </section>
-
-          {/* -------------------------------------------------- reset */}
-          <section className="flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-rule-2 pt-4">
-            <p className="min-w-0 flex-1 basis-56 font-serif text-[13px] leading-normal text-ink-3">
-              Reset progress clears scheduling for this opening only. The review history log is kept.
-            </p>
-            {confirmReset ? (
-              <div className="flex items-center gap-2">
-                <button type="button" onClick={doReset} disabled={resetting} className="btn-danger">
-                  {resetting ? 'Resetting…' : 'Yes, reset'}
-                </button>
-                <button type="button" onClick={() => setConfirmReset(false)} className="btn-quiet">
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button type="button" onClick={() => setConfirmReset(true)} className="btn-danger">
-                Reset progress
-              </button>
-            )}
-          </section>
+          </div>
         </div>
       </div>
     </div>

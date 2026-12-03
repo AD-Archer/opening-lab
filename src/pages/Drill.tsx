@@ -10,11 +10,11 @@
 // Pacing: the drill should feel like a person replying, not like a page
 // loading. Every wait below is a base number (normal speed) that gets
 // multiplied by the user's speed choice; nothing waits without a reason.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { RefObject } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Chess, type Square } from 'chess.js'
-import { Check, Ellipsis } from 'lucide-react'
+import { Check, Settings2 } from 'lucide-react'
 import { useApp } from '../App'
 import { OPENINGS, cardsForOpening, getOpening, getTree } from '../lib/store'
 import { newCard, review as applyReview, gradeAnswer } from '../lib/srs'
@@ -23,7 +23,9 @@ import type { CardState, Grade, Opening } from '../lib/types'
 import { Board, type RecentMove } from '../components/Board'
 import { GradeButton, Progress, Spinner } from '../components/ui'
 import { MoveTheory, PrincipleChip } from '../components/Theory'
-import { clueFor, type Clue } from '../lib/hints'
+import type { Clue } from '../lib/hints'
+import { curatedClue } from '../data/clues'
+import { LINE_NAMES } from '../data/lineNames'
 import { getMoveTheory, getPrinciple } from '../data/theory'
 
 type Mode = 'guided' | 'blitz'
@@ -86,6 +88,8 @@ interface Feedback {
   recovered: boolean
   /** how many wrong attempts at this position (1 on the first miss) */
   misses: number
+  /** answered right after asking for the piece or the arrow */
+  assisted: boolean
 }
 
 /**
@@ -103,6 +107,8 @@ interface Boundary {
   lineNo: number
   lineCount: number
   openingName: string
+  /** the variation that just finished, e.g. "Evans Gambit" */
+  lineName: string | null
   /** the completed line, in SAN, for the notation strip */
   sans: string[]
   /** how many of those plies were the user's */
@@ -112,6 +118,7 @@ interface Boundary {
   /** index of the next line, or null when `last` */
   nextIndex: number | null
   nextOpening: string | null
+  nextLineName: string | null
   /** the next line's first plies, so the hand-off names a move and not a number */
   nextSans: string[] | null
   correct: number
@@ -136,6 +143,17 @@ interface Session {
   lastMove: { from: string; to: string } | null
   wrongMove: { from: string; to: string } | null
   hintMove: { from: string; to: string } | null
+  /**
+   * The opponent's book reply to a move just answered, waiting to be played.
+   * Your move lands alone first; the reply follows after the opponent's beat,
+   * so a capture and its recapture read as two moves, not one jump.
+   */
+  queuedReply: { fen: string; lastMove: { from: string; to: string } | null } | null
+  /**
+   * How far up the hint ladder this position is: 0 none, 1 the piece that
+   * moves is ringed, 2 an arrow shows where it goes. The user still plays it.
+   */
+  hintLevel: 0 | 1 | 2
   hinted: boolean
   answers: number
   /** lines finished — drives the line boundary beat */
@@ -168,6 +186,8 @@ const EMPTY: Session = {
   lastMove: null,
   wrongMove: null,
   hintMove: null,
+  queuedReply: null,
+  hintLevel: 0,
   hinted: false,
   answers: 0,
   linesDone: 0,
@@ -204,30 +224,32 @@ const samePosition = (a: string, b: string): boolean =>
   a.split(' ').slice(0, 4).join(' ') === b.split(' ').slice(0, 4).join(' ')
 
 /**
- * Position to draw the moment a correct answer is confirmed.
- *
- * When the line's next ply is the opponent's reply to exactly the move just
- * played, play it forward so the board shows a position where it is the
- * user's turn again. That keeps the board usable while the confirmation is on
- * screen (AGENTS.md): your next move both dismisses the panel and answers the
- * next question. The line already fixes the reply, so a branch point is no
- * reason to stop.
+ * What the board does once a move is answered: the move just played lands now,
+ * and when the line's next ply is the opponent's reply to exactly that move,
+ * the reply is queued to follow after the opponent's beat. Once it lands it is
+ * the user's turn again while the confirmation is still on screen (AGENTS.md):
+ * the next move both dismisses the panel and answers the next question.
  *
  * If the user played a different book move than the line follows, the reply
- * may not fit the position, so the board stays on the move played.
+ * may not fit the position, so nothing is queued.
  */
-const shownAfterAnswer = (
+const stageAnswer = (
   line: Line,
   ply: number,
   played: string,
-): { fen: string; lastMove: { from: string; to: string } | null } => {
+): Pick<Session, 'boardFen' | 'lastMove' | 'queuedReply'> => {
   const p = line.plies[ply]
   const afterPlayed = fenAfter(p.fen, played)
   const next = line.plies[ply + 1]
+  const lastMove = moveSquares(p.fen, played)
   if (!next || next.userMove || !samePosition(afterPlayed, next.fen)) {
-    return { fen: afterPlayed, lastMove: moveSquares(p.fen, played) }
+    return { boardFen: afterPlayed, lastMove, queuedReply: null }
   }
-  return { fen: fenAfter(next.fen, next.san), lastMove: moveSquares(next.fen, next.san) }
+  return {
+    boardFen: afterPlayed,
+    lastMove,
+    queuedReply: { fen: fenAfter(next.fen, next.san), lastMove: moveSquares(next.fen, next.san) },
+  }
 }
 
 /**
@@ -259,10 +281,37 @@ const recentMovesFor = (
     })
 }
 
+/**
+ * The name of the variation a drill line follows. A drill line is always one
+ * of the opening's authored lines (the card's path, then the first branch at
+ * every node, which is the earliest authored line through it), so this is an
+ * exact match on the moves; the longest shared prefix covers anything else.
+ */
+const lineNameFor = (line: Line | undefined): string | null => {
+  if (!line) return null
+  const opening = getOpening(line.openingId)
+  const names = LINE_NAMES[line.openingId]
+  if (!opening || !names) return null
+  const sans = line.plies.map((p) => p.san)
+  let best = -1
+  let bestLen = 0
+  opening.lines.forEach((text, i) => {
+    const authored = text.trim().split(/\s+/)
+    let n = 0
+    while (n < sans.length && n < authored.length && sanMatches(sans[n], authored[n])) n++
+    if (n > bestLen) {
+      best = i
+      bestLen = n
+    }
+  })
+  return best >= 0 ? (names[best] ?? null) : null
+}
+
 /* ----------------------------------------------------------------- pacing */
 
-// Base waits in ms at normal speed for the opponent's reply. Replying after
-// 140ms reads as a person thinking for a beat rather than a page loading.
+// Base waits in ms at normal speed before the opponent replies. Long enough to
+// see your own move land and then watch theirs: at 140ms a recapture arrived in
+// the same instant as the capture and read as one jump.
 //
 // Nothing here covers a hint or a miss. A hint stays on screen until the user
 // moves on: a hint that dissolved after 1.4s was the bug, because you cannot
@@ -270,17 +319,17 @@ const recentMovesFor = (
 // is live and the only way forward is a move or an explicit skip.
 const BASE_WAIT: Record<Wait, Record<Mode, number>> = {
   // the opponent is thinking for a beat — long enough to read as a reply
-  opponent: { guided: 140, blitz: 110 },
+  opponent: { guided: 450, blitz: 280 },
 }
 
 /** 0.5× / 1× / 2× of the base beats */
 const SPEED_SCALE: Record<Speed, number> = { snappy: 0.5, normal: 1, study: 2 }
 
-// Reduced motion kills the transition that used to carry the beat, so a wait
-// that only exists to pace animation collapses to a frame. Hints and misses
-// have no wait to shorten: they wait for a person.
+// Reduced motion drops the slide, not the pause: the pause is there so the two
+// moves can be told apart, which matters just as much without animation. Hints
+// and misses have no wait to shorten: they wait for a person.
 const REDUCED_WAIT: Record<Wait, number> = {
-  opponent: 30,
+  opponent: 350,
 }
 
 const waitMs = (wait: Wait, mode: Mode, speed: Speed, reduced: boolean) =>
@@ -600,7 +649,13 @@ export default function Drill() {
       // few px toward the browser's adjustment, and that drift is what we undo.
       scrollPin.current = { y: live ? live.y : window.scrollY, until: Math.max(live?.until ?? 0, until) }
     }
-    if (prev.phase !== next.phase || prev.ply !== next.ply || prev.index !== next.index) {
+    // the board alone changing (a queued reply landing) is a step worth timing too
+    if (
+      prev.phase !== next.phase ||
+      prev.ply !== next.ply ||
+      prev.index !== next.index ||
+      prev.boardFen !== next.boardFen
+    ) {
       const trace = ((window as unknown as { __drillTrace?: unknown[] }).__drillTrace ??= [])
       trace.push({
         t: Math.round(performance.now() * 100) / 100,
@@ -653,6 +708,7 @@ export default function Drill() {
       hintMove: null,
       wrongMove: null,
       lastMove: null,
+      queuedReply: null,
       // stay on the position the line finished in: the board must not move
       boardFen: last ? fenAfter(last.fen, last.san) : cur.boardFen,
       linesDone: cur.linesDone + 1,
@@ -661,11 +717,13 @@ export default function Drill() {
         lineNo: index + 1,
         lineCount: cur.lines.length,
         openingName: getOpening(line.openingId)?.name ?? '',
+        lineName: lineNameFor(line),
         sans: line.plies.map((p) => p.san),
         userPlies: line.plies.filter((p) => p.userMove).length,
         last: nextIndex === null,
         nextIndex,
         nextOpening: next ? (getOpening(next.openingId)?.name ?? '') : null,
+        nextLineName: next ? lineNameFor(next) : null,
         // the first moves of the next line, so the hand-off names a move
         nextSans: next ? next.plies.slice(0, 3).map((p) => p.san) : null,
         correct: cur.correct,
@@ -707,6 +765,8 @@ export default function Drill() {
         boardFen: playedFen ?? p.fen,
         wrongMove: null,
         hintMove: null,
+        queuedReply: null,
+        hintLevel: 0,
         hinted: false,
       }
       if (p.userMove) {
@@ -798,7 +858,7 @@ export default function Drill() {
    *   · a blitz timeout
    *   · a correct or recovered answer
    *   After a correct answer or a hint the board already shows the opponent's
-   *   reply (shownAfterAnswer), so it is the user's turn. Moving a piece
+   *   reply once its beat has passed (stageAnswer), so it is the user's turn. Moving a piece
    *   records the grade, leaves the panel, and answers the next question with
    *   that same move. Next, Space/Enter or a grade (1-4) also leave.
    *
@@ -1001,7 +1061,7 @@ export default function Drill() {
       const card = cardFor(line.openingId, p, matched ?? p.san)
       const budget = cur.mode === 'blitz' ? budgetFor(card) : 0
 
-      const grade: Grade =
+      let grade: Grade =
         cur.mode === 'blitz'
           ? correct
             ? ms <= budget * 0.5
@@ -1009,6 +1069,13 @@ export default function Drill() {
               : 3
             : 1
           : gradeAnswer(card, correct, ms, false)
+
+      // Asking for the piece or the arrow is a hint: a right answer after it is
+      // graded as guided, never as recalled. It is study, not failure, so it
+      // neither breaks nor extends the streak, and stays out of accuracy.
+      const assisted = correct && cur.hintLevel > 0
+      const helped: Grade = cur.mode === 'blitz' ? 2 : 3
+      if (assisted && grade > helped) grade = helped
 
       const interval = applyReview(card, grade).intervalDays
       const bookMove = moveSquares(p.fen, p.san)
@@ -1018,16 +1085,18 @@ export default function Drill() {
       blip(correct ? 'good' : 'bad')
       devLog({ event: 'answer', ok: correct, retried: false })
 
-      const counts = {
-        answers: cur.answers + 1,
-        correct: cur.correct + (correct ? 1 : 0),
-        streak: correct ? cur.streak + 1 : 0,
-        best: Math.max(cur.best, correct ? cur.streak + 1 : cur.streak),
-        wait: null,
-      }
+      const counts = assisted
+        ? { answers: cur.answers + 1, hintsUsed: cur.hintsUsed + 1, wait: null }
+        : {
+            answers: cur.answers + 1,
+            correct: cur.correct + (correct ? 1 : 0),
+            streak: correct ? cur.streak + 1 : 0,
+            best: Math.max(cur.best, correct ? cur.streak + 1 : cur.streak),
+            wait: null,
+          }
 
       if (correct) {
-        const shown = shownAfterAnswer(line, cur.ply, played ?? p.san)
+        const staged = stageAnswer(line, cur.ply, played ?? p.san)
         // The move lands on the board in the same frame as the input, so the
         // piece never sits still waiting for the app to catch up. With
         // auto-continue on, the beat effect below carries it on.
@@ -1046,14 +1115,13 @@ export default function Drill() {
             interval,
             recovered: false,
             misses: 0,
+            assisted,
           },
-          // Show the position after the opponent's reply where the line
-          // knows it, so it is the user's turn and the next move is a move
-          // away. See shownAfterAnswer.
-          boardFen: shown.fen,
+          // Your move lands now; the opponent's reply follows after its beat.
+          // See stageAnswer.
+          ...staged,
           wrongMove: null,
           hintMove: null,
-          lastMove: shown.lastMove,
         })
         return
       }
@@ -1079,10 +1147,12 @@ export default function Drill() {
             interval: applyReview(card, lapse).intervalDays,
             recovered: false,
             misses: 1,
+            assisted: false,
           },
           boardFen: p.fen,
           wrongMove: playedMove,
-          hintMove: bookMove,
+          // the book move stays hidden: the hint ladder is how to get it
+          hintMove: null,
           lastMove: null,
         })
         return
@@ -1106,6 +1176,7 @@ export default function Drill() {
           interval,
           recovered: false,
           misses: 1,
+          assisted: false,
         },
         boardFen: p.fen,
         wrongMove: playedMove,
@@ -1139,13 +1210,12 @@ export default function Drill() {
       devLog({ event: 'answer', ok: !!matched, retried: true })
 
       if (matched) {
-        const shown = shownAfterAnswer(line, cur.ply, played)
+        const staged = stageAnswer(line, cur.ply, played)
         commit({
           ...cur,
           phase: 'feedback',
           feedback: { ...cur.feedback, ok: true, recovered: true, played },
-          boardFen: shown.fen,
-          lastMove: shown.lastMove,
+          ...staged,
           wrongMove: null,
           hintMove: null,
           wait: null,
@@ -1158,7 +1228,7 @@ export default function Drill() {
         feedback: { ...cur.feedback, misses: cur.feedback.misses + 1, played },
         boardFen: p.fen,
         wrongMove: playedMove,
-        hintMove: moveSquares(p.fen, p.san),
+        hintMove: null,
         lastMove: null,
       })
     },
@@ -1207,79 +1277,44 @@ export default function Drill() {
   )
 
   /**
-   * Hint: an inline reveal, not a modal. The book move plays out on the board
-   * and its note appears beside it.
-   *
-   * A hint NEVER advances on a timer. Reading the move and its explanation is
-   * the entire value of asking, so a clock on it defeats the feature — and 1.4s
-   * is not enough to read either. It waits for the user exactly like a wrong
-   * answer does: Next, or Space/Enter. Nothing on the board advances it.
-   *
-   * Asking is studying, not failing: the card is still scheduled (good in
-   * guided, hard in blitz) and the streak is left alone.
-   *
-   * From 'retry' it is the escape hatch, and the miss stands: the existing
-   * lapse pending is kept (no second pending for the position), and the rep is
-   * not re-counted as a hint, so it stays in accuracy as the miss it was.
+   * The hint ladder: H, or the button, climbs one rung. First the piece that
+   * moves is ringed, then an arrow shows where it goes. The user always plays
+   * the move: a hint that played it for them was not a hint. Works on a fresh
+   * question and after a miss, where the book move is not otherwise revealed.
    */
-  const hint = useCallback(() => {
+  const hintStep = useCallback(() => {
     const cur = sRef.current
     if (cur.phase !== 'question' && cur.phase !== 'retry') return
-    const line = cur.lines[cur.index]
-    const p = line?.plies[cur.ply]
-    if (!line || !p) return
-
-    const reveal = moveSquares(p.fen, p.san)
-    const played = shownAfterAnswer(line, cur.ply, p.san)
+    if (cur.hintLevel >= 2) return
     blip('soft')
+    devLog({ event: 'hint', level: cur.hintLevel + 1, ply: cur.ply })
+    commit({ ...cur, hintLevel: (cur.hintLevel + 1) as 1 | 2 })
+  }, [blip, commit])
 
-    const shown = {
-      phase: 'feedback' as const,
-      hinted: true,
-      hintMove: reveal,
-      wrongMove: null,
-      // play it out, with the reply where the line knows it, so the next
-      // move is the user's and playing it carries straight on
-      lastMove: played.lastMove,
-      boardFen: played.fen,
-      // no wait: a hint is reading material and it stays until it has been read
-      wait: null,
-    }
-
-    if (cur.phase === 'retry') {
-      if (!cur.feedback || !cur.pending) return
-      commit({
-        ...cur,
-        ...shown,
-        feedback: { ...cur.feedback, ok: false, hinted: true, recovered: false },
-      })
-      return
-    }
-
-    const card = cardFor(line.openingId, p)
-    const ms = Math.max(0, Date.now() - cur.qStart)
-    const grade: Grade = cur.mode === 'blitz' ? 2 : 3
-    const interval = applyReview(card, grade).intervalDays
-
-    commit({
-      ...cur,
-      ...shown,
-      pending: { card, ms, grade, id: (answerSeq.current += 1) },
-      feedback: {
-        ok: false,
-        timedOut: false,
-        hinted: true,
-        played: null,
-        expected: p.san,
-        grade,
-        interval,
-        recovered: false,
-        misses: 0,
-      },
-      answers: cur.answers + 1,
-      hintsUsed: cur.hintsUsed + 1,
-    })
-  }, [blip, cardFor, commit])
+  /**
+   * Back to the first move of the line being drilled, at any point in it.
+   * Like skipping, it is not an answer: an unanswered position is not graded,
+   * and one that was answered keeps the grade it already has.
+   */
+  const restartLine = useCallback(() => {
+    const cur = sRef.current
+    if (cur.phase === 'setup' || cur.phase === 'done' || cur.phase === 'empty') return
+    if ((cur.phase === 'retry' || cur.phase === 'feedback') && cur.pending) recordOnce(cur.pending)
+    setHistory(null)
+    devLog({ event: 'restart-line', index: cur.index })
+    commit(
+      enterPly(
+        {
+          ...cur,
+          ply: 0,
+          boundary: null,
+          // a finished line that is played again is not finished twice
+          linesDone: cur.phase === 'lineDone' ? Math.max(0, cur.linesDone - 1) : cur.linesDone,
+        },
+        0,
+      ),
+    )
+  }, [commit, enterPly, recordOnce])
 
   const skipLine = useCallback(() => {
     const cur = sRef.current
@@ -1364,6 +1399,24 @@ export default function Drill() {
     return () => window.clearTimeout(t)
   }, [s.phase, s.ply, s.index, s.mode, speed, reduced, commit, enterPly])
 
+  // The reply to a move just answered. Same beat as any opponent move, so a
+  // capture and its recapture are two moves you can follow, not one jump. It
+  // only moves the opponent's piece: it never grades, never leaves feedback,
+  // and the panel stays until the user moves or presses Next.
+  useEffect(() => {
+    const queued = s.queuedReply
+    if (!queued) return
+    const t = window.setTimeout(
+      () => {
+        const cur = sRef.current
+        if (cur.queuedReply !== queued) return
+        commit({ ...cur, boardFen: queued.fen, lastMove: queued.lastMove, queuedReply: null })
+      },
+      waitMs('opponent', s.mode, speed, reduced),
+    )
+    return () => window.clearTimeout(t)
+  }, [s.queuedReply, s.mode, speed, reduced, commit])
+
   /* ------------------------------------------------ the line boundary */
 
   // No timer here: the hand-off waits for a move, the Next line button or
@@ -1397,8 +1450,8 @@ export default function Drill() {
 
   /* -------------------------------------------------------- keyboard */
 
-  const keyActions = useRef({ hint, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine })
-  keyActions.current = { hint, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine }
+  const keyActions = useRef({ hintStep, restartLine, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine })
+  keyActions.current = { hintStep, restartLine, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine }
 
   // read by the key listener and the beat's skip listener without re-binding
   const historyRef = useRef<HistoryView | null>(null)
@@ -1592,6 +1645,14 @@ export default function Drill() {
         return
       }
 
+      // R restarts the line from any phase of it, so it sits above the
+      // per-phase branches that return early
+      if ((e.key === 'r' || e.key === 'R') && cur.phase !== 'setup' && cur.phase !== 'done' && cur.phase !== 'empty') {
+        e.preventDefault()
+        keyActions.current.restartLine()
+        return
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault()
         // Leaving from a state that already holds a grade records it first. The
@@ -1621,7 +1682,7 @@ export default function Drill() {
         }
         if (e.key === 'h' || e.key === 'H') {
           e.preventDefault()
-          keyActions.current.hint()
+          keyActions.current.hintStep()
           return
         }
         // in 'retry' Space/Enter is "skip ahead": records the lapse, moves on
@@ -1721,20 +1782,17 @@ export default function Drill() {
   // past move shows the clue that move got, not the one on screen now.
   const clues = useMemo<Record<number, Clue>>(() => {
     if (!line) return {}
-    const side = opening?.side ?? 'white'
-    const recent: Clue[] = []
     const out: Record<number, Clue> = {}
-    for (let i = 0; i < line.plies.length; i++) {
-      const p = line.plies[i]
-      if (!p.userMove) continue
-      // the last time this side was asked was two plies back
-      const prevFen = i >= 2 ? line.plies[i - 2].fen : null
-      const next = clueFor(p.fen, i, side, { prevFen, recent })
-      recent.push(next)
-      out[i] = next
-    }
+    line.plies.forEach((p, i) => {
+      if (!p.userMove) return
+      // Only the opening's own clue for this move. The old board-reading engine
+      // is not a fallback: its facts were true but unrelated to the move asked
+      // for, and an unrelated clue is worse than none.
+      const curated = curatedClue(line.openingId, p.fen, p.san)
+      if (curated) out[i] = { principle: curated.principle, text: curated.text, specific: true, key: `curated:${i}` }
+    })
     return out
-  }, [line?.sig, opening?.side])
+  }, [line])
 
   const clue = ply ? (clues[s.ply] ?? null) : null
   // the clue that was showing when the reviewed ply was the question on screen
@@ -1749,9 +1807,6 @@ export default function Drill() {
    * only ever mean chess: select, show dots, move a piece. A correct move
    * carries on by itself (auto-continue); a miss waits for another move.
    */
-
-  // mobile overflow menu (mode + skip live here below lg)
-  const [menuOpen, setMenuOpen] = useState(false)
 
   /*
    * Keep the newest move in view.
@@ -1821,6 +1876,10 @@ export default function Drill() {
   }
 
   const lineNo = Math.min(s.index + 1, s.lines.length)
+  const lineName = lineNameFor(line)
+  // the move the hint ladder points at, while the position is still being asked
+  const hintSquares =
+    !reviewing && (s.phase === 'question' || s.phase === 'retry') && ply ? moveSquares(ply.fen, ply.san) : null
   const budget = s.budget
   const timerPct = budget > 0 ? Math.min(100, (remain / budget) * 100) : 0
   const exit = () => navigate(s.openingId ? `/opening/${s.openingId}` : '/')
@@ -1835,7 +1894,7 @@ export default function Drill() {
   const status = reviewing
     ? ''
     : s.phase === 'retry'
-      ? 'Book move in green'
+      ? ''
       : s.phase === 'feedback'
         ? hinted
           ? 'The book move, played out'
@@ -1859,11 +1918,6 @@ export default function Drill() {
 
   return (
     <div className="flex min-h-dvh flex-col">
-      {/* outside-tap catcher for the mobile menu; sits under the header */}
-      {menuOpen && (
-        <div aria-hidden className="fixed inset-0 z-10 lg:hidden" onClick={() => setMenuOpen(false)} />
-      )}
-
       {/* ------------------------------------------------------ top bar */}
       <header className="relative z-30">
         <div className="border-b border-rule-2">
@@ -1878,26 +1932,33 @@ export default function Drill() {
               <span aria-hidden="true">&times;</span>
             </button>
 
-            <span className="min-w-0 truncate font-serif text-[15px] font-medium text-ink">
+            <span className="min-w-0 truncate font-serif text-[15px] font-medium text-ink" title={lineName ?? undefined}>
               {opening?.name ?? 'Mixed review'}
+              {lineName && (
+                <>
+                  <span className="text-ink-4"> · </span>
+                  <span className="font-normal text-ink-2" data-line-name="">
+                    {lineName}
+                  </span>
+                </>
+              )}
             </span>
             <span className="shrink-0 font-serif text-[14px] text-ink-3 tabular-nums">
-              {lineNo} of {s.lines.length}
+              Line {lineNo} of {s.lines.length}
             </span>
 
-            <div className="relative ml-auto flex shrink-0 items-center gap-4">
-              {/* desktop: the full cluster */}
-              <div className="hidden items-center gap-4 lg:flex xl:gap-5">
-                <ModeToggle mode={s.mode} onChange={setMode} />
-                <SpeedControl speed={speed} onChange={setSpeed} />
-                <TextToggle
-                  active={autoContinue}
-                  onClick={() => setAutoContinue(!autoContinue)}
-                  label="Continue automatically after a correct move"
-                  title="Continue automatically after a correct move"
+            <div className="ml-auto flex shrink-0 items-center gap-4">
+              {/* the two line actions stay one click away on desktop; everything
+                  that is a preference lives behind the gear */}
+              <div className="hidden items-center gap-4 lg:flex">
+                <button
+                  type="button"
+                  onClick={restartLine}
+                  className="flex cursor-pointer items-center gap-1.5 font-sans text-[13px] text-ink-3 underline underline-offset-4 hover:text-ink"
+                  title="Restart this line from its first move (R)"
                 >
-                  Auto-next
-                </TextToggle>
+                  Restart line
+                </button>
                 <button
                   type="button"
                   onClick={skipLine}
@@ -1908,92 +1969,16 @@ export default function Drill() {
                 </button>
               </div>
 
-              {/* mobile: one overflow control */}
-              <button
-                type="button"
-                onClick={() => setMenuOpen((o) => !o)}
-                className="btn-quiet h-11 w-11 !px-0 !py-0 lg:hidden"
-                aria-label="Session options"
-                aria-expanded={menuOpen}
-                aria-haspopup="menu"
-              >
-                <Ellipsis className="size-4" />
-              </button>
-
-              {menuOpen && (
-                <div
-                  role="menu"
-                  className="animate-pop absolute top-11 right-1 z-20 w-56 rounded-[2px] border border-rule-2 bg-paper-2 p-1 lg:hidden"
-                >
-                  <p className="label px-2.5 pt-1 pb-0.5">Speed</p>
-                  {SPEEDS.map((sp) => (
-                    <button
-                      key={sp}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={speed === sp}
-                      onClick={() => {
-                        setMenuOpen(false)
-                        setSpeed(sp)
-                      }}
-                      className={`flex min-h-11 w-full cursor-pointer items-center gap-2 px-2.5 text-left font-sans text-[13px] hover:bg-paper-3 ${
-                        speed === sp ? 'text-forest' : 'text-ink-2'
-                      }`}
-                    >
-                      <span className="flex-1">{SPEED_META[sp].label}</span>
-                      {speed === sp && <Check className="size-3.5" />}
-                    </button>
-                  ))}
-                  <div className="my-1 h-px bg-rule" />
-                  <p className="label px-2.5 pt-1 pb-0.5">Mode</p>
-                  {(['guided', 'blitz'] as Mode[]).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={s.mode === m}
-                      onClick={() => {
-                        setMenuOpen(false)
-                        if (m !== s.mode) setMode(m)
-                      }}
-                      className={`flex min-h-11 w-full cursor-pointer items-center gap-2 px-2.5 text-left font-sans text-[13px] hover:bg-paper-3 ${
-                        s.mode === m ? 'text-forest' : 'text-ink-2'
-                      }`}
-                    >
-                      <span className="flex-1">{m === 'guided' ? 'Guided' : 'Blitz'}</span>
-                      {s.mode === m && <Check className="size-3.5" />}
-                    </button>
-                  ))}
-                  <div className="my-1 h-px bg-rule" />
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={autoContinue}
-                    onClick={() => {
-                      setMenuOpen(false)
-                      setAutoContinue(!autoContinue)
-                    }}
-                    className={`flex min-h-11 w-full cursor-pointer items-center gap-2 px-2.5 py-2 text-left font-sans text-[13px] leading-snug hover:bg-paper-3 ${
-                      autoContinue ? 'text-forest' : 'text-ink-2'
-                    }`}
-                  >
-                    <span className="flex-1">Continue automatically after a correct move</span>
-                    {autoContinue && <Check className="size-3.5 shrink-0" />}
-                  </button>
-                  <div className="my-1 h-px bg-rule" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      skipLine()
-                    }}
-                    className="flex min-h-11 w-full cursor-pointer items-center gap-2 px-2.5 text-left font-sans text-[13px] text-ink-2 hover:bg-paper-3 hover:text-ink"
-                  >
-                    Skip line
-                  </button>
-                </div>
-              )}
+              <DrillSettings
+                mode={s.mode}
+                onMode={setMode}
+                speed={speed}
+                onSpeed={setSpeed}
+                autoContinue={autoContinue}
+                onAutoContinue={setAutoContinue}
+                onRestart={restartLine}
+                onSkip={skipLine}
+              />
             </div>
           </div>
         </div>
@@ -2041,12 +2026,12 @@ export default function Drill() {
                   aria-hidden="true"
                   className={`pointer-events-none absolute inset-x-0 top-1/2 z-10 -translate-y-1/2 ${reduced ? '' : 'animate-pop'}`}
                 >
-                  <div className="mx-auto w-fit rounded-[3px] bg-forest px-5 py-2.5 text-center text-paper shadow-[0_4px_16px_rgba(23,21,18,0.35)]">
-                    <p className="font-serif text-[22px] leading-tight font-[600]">
+                  <div className="mx-auto w-fit rounded-[4px] bg-forest px-8 py-4 text-center text-paper shadow-[0_6px_24px_rgba(23,21,18,0.4)]">
+                    <p className="font-serif text-[28px] leading-tight font-[600] sm:text-[34px]">
                       {s.boundary.last ? 'All lines complete' : 'Line complete'}
                     </p>
-                    <p className="font-sans text-[12.5px] text-paper/80">
-                      {s.boundary.lineNo} of {s.boundary.lineCount}
+                    <p className="mt-0.5 font-sans text-[14px] text-paper/80">
+                      Line {s.boundary.lineNo} of {s.boundary.lineCount}
                     </p>
                   </div>
                 </div>
@@ -2057,6 +2042,8 @@ export default function Drill() {
                 onMove={onBoardMove}
                 enabled={canPlay}
                 recentMoves={recentMoves}
+                markSquare={hintSquares && s.hintLevel >= 1 ? hintSquares.from : null}
+                hintArrow={hintSquares && s.hintLevel >= 2 ? hintSquares : null}
                 wrongMove={reviewing ? null : s.wrongMove}
                 hintMove={reviewing ? null : s.hintMove}
                 shake={!reduced && !reviewing && !!s.wrongMove}
@@ -2177,8 +2164,8 @@ export default function Drill() {
               beatFill={beatFill}
               onGrade={commitGrade}
               onNext={advance}
-              onHint={hint}
-              onRetryHint={hint}
+              hintLevel={s.hintLevel}
+              onHint={hintStep}
             />
           )}
         </div>
@@ -2274,58 +2261,182 @@ const MiniStat = ({
   </div>
 )
 
-/** Underlined text toggle: active is forest with a 2px rule, the rest are plain ink-3. */
-const TextToggle = ({
-  active,
-  onClick,
-  children,
-  label,
-  title,
+/**
+ * The drill's preferences, behind one gear.
+ *
+ * Mode, pace and Auto-next are set once and left alone, so they do not belong
+ * in the header next to the line name. On a phone the panel also carries the
+ * two line actions, which have no room in the bar there.
+ */
+const DrillSettings = ({
+  mode,
+  onMode,
+  speed,
+  onSpeed,
+  autoContinue,
+  onAutoContinue,
+  onRestart,
+  onSkip,
 }: {
-  active: boolean
-  onClick: () => void
-  children: string
-  label?: string
-  title?: string
+  mode: Mode
+  onMode: (m: Mode) => void
+  speed: Speed
+  onSpeed: (s: Speed) => void
+  autoContinue: boolean
+  onAutoContinue: (on: boolean) => void
+  onRestart: () => void
+  onSkip: () => void
+}) => {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const buttonRef = useRef<HTMLButtonElement | null>(null)
+  const panelId = useId()
+
+  // a press anywhere else closes it, the board included (and the board still
+  // gets the press: it is never locked)
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [open])
+
+  // While it is open, keys belong to the panel: Escape closes it instead of
+  // leaving the drill, and Space or Enter on an option must not advance a line.
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!open) return
+    e.stopPropagation()
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      setOpen(false)
+      buttonRef.current?.focus()
+    }
+  }
+
+  const act = (fn: () => void) => () => {
+    setOpen(false)
+    fn()
+  }
+
+  return (
+    <div ref={wrapRef} className="relative" onKeyDown={onKeyDown}>
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className={`btn-quiet h-11 w-11 !px-0 !py-0 ${open ? 'text-ink' : ''}`}
+        aria-label="Drill settings"
+        title="Drill settings"
+        aria-expanded={open}
+        aria-controls={panelId}
+      >
+        <Settings2 aria-hidden="true" className="size-[18px]" />
+      </button>
+
+      {open && (
+        <div
+          id={panelId}
+          role="dialog"
+          aria-label="Drill settings"
+          className="animate-pop absolute top-full right-0 z-40 mt-1 w-[min(20rem,calc(100vw-1rem))] rounded-[2px] border border-rule-2 bg-paper-2 p-3"
+        >
+          <SettingsGroup label="Mode" note="Switching starts the session again.">
+            {(['guided', 'blitz'] as Mode[]).map((m) => (
+              <SettingsOption
+                key={m}
+                name="drill-mode"
+                checked={mode === m}
+                onChange={() => m !== mode && onMode(m)}
+                label={m === 'guided' ? 'Guided' : 'Blitz'}
+                hint={m === 'guided' ? 'No clock, learn the lines.' : '5s / 3s / 2s per move.'}
+              />
+            ))}
+          </SettingsGroup>
+
+          <SettingsGroup label="Opponent pace">
+            {SPEEDS.map((sp) => (
+              <SettingsOption
+                key={sp}
+                name="drill-speed"
+                checked={speed === sp}
+                onChange={() => onSpeed(sp)}
+                label={SPEED_META[sp].label}
+                hint={SPEED_META[sp].hint}
+              />
+            ))}
+          </SettingsGroup>
+
+          <label className="flex min-h-11 cursor-pointer items-start gap-3 border-t border-rule px-1 pt-3">
+            <input
+              type="checkbox"
+              checked={autoContinue}
+              onChange={(e) => onAutoContinue(e.target.checked)}
+              className="mt-0.5 size-4 shrink-0 cursor-pointer accent-forest"
+            />
+            <span className="min-w-0">
+              <span className="block font-sans text-[13.5px] text-ink">Auto-next</span>
+              <span className="block font-serif text-[12.5px] leading-snug text-ink-3">
+                Move on by itself after a correct move. Any tap or key skips the wait.
+              </span>
+            </span>
+          </label>
+
+          <div className="mt-3 flex flex-col border-t border-rule pt-2 lg:hidden">
+            <button
+              type="button"
+              onClick={act(onRestart)}
+              className="flex min-h-11 cursor-pointer items-center px-1 text-left font-sans text-[13.5px] text-ink-2 hover:text-ink"
+            >
+              Restart line
+            </button>
+            <button
+              type="button"
+              onClick={act(onSkip)}
+              className="flex min-h-11 cursor-pointer items-center px-1 text-left font-sans text-[13.5px] text-ink-2 hover:text-ink"
+            >
+              Skip line
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const SettingsGroup = ({ label, note, children }: { label: string; note?: string; children: ReactNode }) => (
+  <fieldset className="mb-3 min-w-0">
+    <legend className="label px-1 pb-1">{label}</legend>
+    <div className="flex flex-col">{children}</div>
+    {note && <p className="px-1 pt-1 font-serif text-[12px] text-ink-4 italic">{note}</p>}
+  </fieldset>
+)
+
+const SettingsOption = ({
+  name,
+  checked,
+  onChange,
+  label,
+  hint,
+}: {
+  name: string
+  checked: boolean
+  onChange: () => void
+  label: string
+  hint: string
 }) => (
-  <button
-    type="button"
-    onClick={onClick}
-    aria-pressed={active}
-    aria-label={label}
-    title={title}
-    className={`cursor-pointer border-b-2 py-0.5 font-sans text-[13px] ${
-      active ? 'border-forest text-forest' : 'border-transparent text-ink-3 hover:text-ink'
+  <label
+    className={`flex min-h-11 cursor-pointer items-center gap-3 rounded-[2px] px-1 py-1.5 hover:bg-paper-3 ${
+      checked ? 'text-forest' : 'text-ink-2'
     }`}
   >
-    {children}
-  </button>
-)
-
-const ModeToggle = ({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => void }) => (
-  <div className="flex items-center gap-3" role="group" aria-label="Drill mode">
-    {(['guided', 'blitz'] as Mode[]).map((m) => (
-      <TextToggle key={m} active={mode === m} onClick={() => onChange(m)}>
-        {m === 'guided' ? 'Guided' : 'Blitz'}
-      </TextToggle>
-    ))}
-  </div>
-)
-
-const SpeedControl = ({ speed, onChange }: { speed: Speed; onChange: (s: Speed) => void }) => (
-  <div className="flex items-center gap-3" role="group" aria-label="Drill speed">
-    {SPEEDS.map((sp) => (
-      <TextToggle
-        key={sp}
-        active={speed === sp}
-        onClick={() => onChange(sp)}
-        label={`${SPEED_META[sp].label} pace`}
-        title={SPEED_META[sp].hint}
-      >
-        {SPEED_META[sp].label}
-      </TextToggle>
-    ))}
-  </div>
+    <input type="radio" name={name} checked={checked} onChange={onChange} className="size-4 shrink-0 cursor-pointer accent-forest" />
+    <span className="min-w-0">
+      <span className="block font-sans text-[13.5px]">{label}</span>
+      <span className="block font-serif text-[12.5px] leading-snug text-ink-3">{hint}</span>
+    </span>
+  </label>
 )
 
 /**
@@ -2352,44 +2463,45 @@ const BoundaryCard = ({
   <section
     data-boundary=""
     aria-live="polite"
-    className={`${reduced ? '' : 'animate-pop'} rounded-[3px] bg-forest px-4 py-4 text-paper shadow-[0_2px_10px_rgba(23,21,18,0.18)]`}
+    className={`${reduced ? '' : 'animate-pop'} rounded-[4px] bg-forest px-5 py-6 text-paper shadow-[0_4px_18px_rgba(23,21,18,0.25)] lg:px-7 lg:py-8`}
   >
     <div className="flex items-center gap-3">
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-paper text-forest">
-        <Check className="size-5" strokeWidth={2.5} aria-hidden />
+      <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-paper text-forest lg:size-14">
+        <Check className="size-7" strokeWidth={2.5} aria-hidden />
       </span>
       <div className="min-w-0">
-        <p className="font-serif text-[24px] leading-[1.15] font-[600]">
+        <p className="font-serif text-[30px] leading-[1.1] font-[600] lg:text-[36px]">
           {boundary.last ? 'All lines complete' : 'Line complete'}
         </p>
-        <p className="truncate font-sans text-[13px] text-paper/80">
-          {boundary.openingName} · line {boundary.lineNo} of {boundary.lineCount}
+        <p className="mt-1 font-sans text-[14px] text-paper/80 lg:text-[15px]">
+          {boundary.lineName ? `${boundary.openingName}, ${boundary.lineName}` : boundary.openingName} · line{' '}
+          {boundary.lineNo} of {boundary.lineCount}
         </p>
       </div>
     </div>
 
     {/* one pip per line: done, this one, still to come */}
-    <div className="mt-3 flex gap-1" aria-hidden="true">
+    <div className="mt-5 flex gap-1.5" aria-hidden="true">
       {Array.from({ length: boundary.lineCount }, (_, i) => (
         <span
           key={i}
-          className={`h-1.5 flex-1 rounded-full ${i < boundary.lineNo ? 'bg-paper' : 'bg-paper/25'}`}
+          className={`h-2 flex-1 rounded-full ${i < boundary.lineNo ? 'bg-paper' : 'bg-paper/25'}`}
         />
       ))}
     </div>
 
-    <p className="notation mt-3 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-paper/85!">
+    <p className="notation mt-4 line-clamp-3 font-serif text-[15px] leading-[1.5] text-paper/85!">
       {boundary.sans.join(' ')}
     </p>
 
-    <p className="mt-3 border-t border-paper/25 pt-3 font-serif text-[15px] leading-normal">
+    <p className="mt-4 border-t border-paper/25 pt-4 font-serif text-[18px] leading-normal lg:text-[20px]">
       {boundary.last ? (
         <>
           {boundary.correct} of {boundary.scored} correct across {boundary.lineCount} lines.
         </>
       ) : (
         <>
-          Next: line {(boundary.nextIndex ?? 0) + 1}
+          Next: {boundary.nextLineName ?? `line ${(boundary.nextIndex ?? 0) + 1}`}
           {boundary.nextSans && boundary.nextSans.length > 0 && (
             <>
               {' — '}
@@ -2413,7 +2525,7 @@ const BoundaryCard = ({
       type="button"
       data-next=""
       onClick={onNext}
-      className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-[3px] bg-paper font-sans text-[15px] font-semibold text-forest transition-colors hover:bg-paper-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-paper"
+      className="mt-5 flex min-h-14 w-full items-center justify-center gap-2 rounded-[3px] bg-paper font-sans text-[17px] font-semibold text-forest transition-colors hover:bg-paper-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-paper"
     >
       {boundary.last ? 'See the summary' : 'Next line'}
       <kbd className="font-sans text-[11px] font-medium text-forest/70">Space</kbd>
@@ -2583,8 +2695,8 @@ const PromptCard = ({
   beatFill,
   onGrade,
   onNext,
+  hintLevel,
   onHint,
-  onRetryHint,
 }: {
   phase: Phase
   mode: Mode
@@ -2606,10 +2718,14 @@ const PromptCard = ({
   beatFill: RefObject<HTMLDivElement | null>
   onGrade: (g: Grade) => void
   onNext: () => void
+  /** rungs of the hint ladder already shown: 1 the piece, 2 the arrow */
+  hintLevel: 0 | 1 | 2
   onHint: () => void
-  onRetryHint: () => void
 }) => {
   const card = pending?.card
+  // the grade buttons open on request, and close again for the next answer
+  const [regrade, setRegrade] = useState(false)
+  useEffect(() => setRegrade(false), [pending?.id])
 
   /*
    * The clue: what to think about, never what to play. It is read off the
@@ -2641,6 +2757,15 @@ const PromptCard = ({
     </div>
   )
 
+  // One rung per press; after the arrow there is nothing left to give away.
+  const hintButton = (className: string) =>
+    hintLevel < 2 ? (
+      <button type="button" onClick={onHint} className={className}>
+        {hintLevel === 0 ? 'Show the piece' : 'Show where it goes'}
+        <span className="kbd hidden sm:inline-flex">H</span>
+      </button>
+    ) : null
+
   if (phase === 'question') {
     return (
       <section className="border-t-2 border-forest pt-3">
@@ -2651,10 +2776,7 @@ const PromptCard = ({
         <p className="mt-1 font-serif text-[14px] leading-normal text-ink-3">
           {mode === 'blitz' ? 'Beat the clock.' : 'Tap or drag the book move.'}
         </p>
-        <button type="button" onClick={onHint} className="btn-ghost mt-3 min-h-11 w-full">
-          Show me this move
-          <span className="kbd hidden sm:inline-flex">H</span>
-        </button>
+        {hintButton('btn-ghost mt-3 min-h-11 w-full')}
       </section>
     )
   }
@@ -2677,32 +2799,27 @@ const PromptCard = ({
             Attempt {feedback.misses}
           </span>
         </div>
-        <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
-          The book plays <span className="notation font-semibold text-ink">{feedback.expected}</span>.
-          {feedback.played && (
-            <>
-              {' '}
-              You played <span className="notation font-semibold text-clay">{feedback.played}</span>.
-            </>
-          )}
-        </p>
+        {feedback.played && (
+          <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+            You played <span className="notation font-semibold text-clay">{feedback.played}</span>. Try
+            again, or take a hint.
+          </p>
+        )}
 
         {/* the same position as the question, so the same clue */}
         {clueBlock}
 
         <div className="mt-3 flex gap-2">
-          <button type="button" onClick={onRetryHint} className="btn-ghost min-h-11 flex-1">
-            Show me this move
-            <span className="kbd hidden sm:inline-flex">H</span>
-          </button>
-          <button type="button" data-next="" onClick={onNext} className="btn-quiet min-h-11 shrink-0 text-ink-3">
+          {hintButton('btn-ghost min-h-11 flex-1')}
+          <button
+            type="button"
+            data-next=""
+            onClick={onNext}
+            className={`btn-quiet min-h-11 text-ink-3 ${hintLevel < 2 ? 'shrink-0' : 'flex-1'}`}
+          >
             Skip ahead
             <span className="kbd">Space</span>
           </button>
-        </div>
-
-        <div className="mt-3 border-t-2 border-rule pt-3">
-          <MoveTheory openingId={openingId} ply={plyIndex} san={feedback.expected} />
         </div>
 
         <p className="mt-3 font-sans text-[12px] text-ink-3">
@@ -2840,7 +2957,7 @@ const PromptCard = ({
     <section className={`animate-pop border-t-2 pt-3 ${ok ? 'border-moss' : 'border-clay'}`}>
       <div className="flex items-center justify-between gap-3">
         <p className={`font-serif text-[20px] leading-[1.25] font-[550] ${ok ? 'text-moss' : 'text-clay'}`}>
-          {ok ? 'Correct' : feedback.timedOut ? 'Out of time' : 'Not the book move'}
+          {ok ? (feedback.assisted ? 'Correct, with a hint' : 'Correct') : feedback.timedOut ? 'Out of time' : 'Not the book move'}
         </p>
         {ok && tick(feedback.played)}
       </div>
@@ -2886,28 +3003,40 @@ const PromptCard = ({
         <MoveTheory openingId={openingId} ply={plyIndex} san={expected} />
       </div>
 
-      <div className="mt-3">
-        {mode === 'guided' && card ? (
-          <>
-            <p className="label mb-2">Grade it yourself</p>
-            <div className="grid grid-cols-4 gap-1.5 [&>button]:min-h-11 lg:grid-cols-2">
-              {([1, 2, 3, 4] as Grade[]).map((g) => (
-                <GradeButton
-                  key={g}
-                  grade={g}
-                  label={GRADE_LABEL[g]}
-                  interval={applyReview(card, g).intervalDays}
-                  onClick={() => onGrade(g)}
-                  primary={feedback.grade === g}
-                />
-              ))}
-            </div>
-          </>
-        ) : (
-          <p className="font-sans text-[12px] text-ink-3">
-            Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span>. Next in{' '}
+      {/*
+        The grade is a quiet line, not a panel: the drill grades the answer on
+        its own, and re-grading is the rare case. "Change" opens the buttons
+        (the 1-4 keys work either way).
+      */}
+      <div className="mt-3 font-sans text-[12px] text-ink-3">
+        <p className="flex flex-wrap items-baseline gap-x-1.5">
+          <span>
+            Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span> · back in{' '}
             <span className="text-ink-2">{shortInterval(feedback.interval)}</span>
-          </p>
+          </span>
+          {mode === 'guided' && card && !regrade && (
+            <button
+              type="button"
+              onClick={() => setRegrade(true)}
+              className="cursor-pointer text-ink-3 underline underline-offset-4 hover:text-ink"
+            >
+              Change
+            </button>
+          )}
+        </p>
+        {mode === 'guided' && card && regrade && (
+          <div className="mt-2 grid grid-cols-4 gap-1.5 [&>button]:min-h-11">
+            {([1, 2, 3, 4] as Grade[]).map((g) => (
+              <GradeButton
+                key={g}
+                grade={g}
+                label={GRADE_LABEL[g]}
+                interval={applyReview(card, g).intervalDays}
+                onClick={() => onGrade(g)}
+                primary={feedback.grade === g}
+              />
+            ))}
+          </div>
         )}
       </div>
     </section>

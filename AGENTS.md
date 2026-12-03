@@ -96,6 +96,18 @@ reported "it moves on too fast" every time. The number was never the problem.
 - Never repeat the same clue at consecutive asking plies in one line.
 - Hints are study, not failure: they grade 3 (guided) / 2 (blitz), never break
   the streak, and never play the error sound.
+- Clues are hand-written per opening, position and book move in
+  `src/data/clues/`; `just check-clues` must pass. The board-reading engine in
+  `src/lib/hints.ts` is NOT a fallback in the drill: its facts were true but
+  unrelated to the move asked for, and an unrelated clue is worse than none.
+- The principle's name is printed above the clue as advice, so it must not
+  argue with the move: no "Castle early" (`king-safety`), and no "Don't move
+  the same piece twice" on a piece's second move.
+- The hint is a ladder: the first press rings the piece that moves, the second
+  draws an arrow to where it goes. The user always plays the move; a hint that
+  plays it for them is not a hint. The ladder is offered after a miss too, and
+  a miss does not reveal the book move on its own. A right answer after a hint
+  caps the grade, stays out of accuracy, and leaves the streak alone.
 
 ---
 
@@ -118,6 +130,11 @@ reported "it moves on too fast" every time. The number was never the problem.
 - Board + prompt visible together at 390×844 without scrolling.
 - No horizontal overflow at 320px.
 - Respect `prefers-reduced-motion`.
+- The drill header holds the opening, the line name, "Line X of Y" and the two
+  line actions (Restart, Skip). Preferences (mode, opponent pace, Auto-next)
+  live behind the settings gear, never as toggles in the bar.
+- The opening page shows one section at a time (Moves / Theory / About /
+  Progress) beside the board; do not stack them back into one long column.
 
 ---
 
