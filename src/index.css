@@ -31,6 +31,10 @@
   --color-wood-light: #e7cfab;
   --color-wood-dark: #9c6b44;
   --color-wood-frame: #6b4a33;
+  /* last-move squares, one color per side so White's and Black's most recent
+     moves read apart at a glance; kept clear of moss (hint) and clay (miss) */
+  --color-move-white: #d9a521;
+  --color-move-black: #3d6db5;
 
   /* --- legacy aliases, removed in phase 2 -----------------------------------
      src/pages/*.tsx and src/App.tsx still use the old class names. These map

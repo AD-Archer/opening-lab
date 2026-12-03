@@ -10,6 +10,18 @@ import type { Square } from 'chess.js'
 
 type Orientation = 'white' | 'black'
 
+export interface RecentMove {
+  from: string
+  to: string
+  side: 'w' | 'b'
+}
+
+// origin lighter than destination, so the direction of the move reads too
+const RECENT_CLS: Record<RecentMove['side'], { from: string; to: string }> = {
+  w: { from: 'bg-move-white/40', to: 'bg-move-white/65' },
+  b: { from: 'bg-move-black/35', to: 'bg-move-black/55' },
+}
+
 export interface BoardProps {
   fen: string
   orientation?: Orientation
@@ -19,6 +31,11 @@ export interface BoardProps {
   enabled?: boolean
   /** highlight the last move played */
   lastMove?: { from: string; to: string } | null
+  /**
+   * Each side's most recent move, tinted by the side that played it. When
+   * given, it replaces the single `lastMove` tint.
+   */
+  recentMoves?: RecentMove[]
   /** the move the user got wrong, flashed red */
   wrongMove?: { from: string; to: string } | null
   /** the correct answer, shown in green after a miss */
@@ -77,6 +94,7 @@ export const Board = ({
   onMove,
   enabled = false,
   lastMove,
+  recentMoves,
   wrongMove,
   hintMove,
   shake = false,
@@ -214,8 +232,10 @@ export const Board = ({
   )
 
   // Newest cue wins: the wrong move is drawn last so it covers the hint.
-  const tints: { move: { from: string; to: string } | null | undefined; cls: string }[] = [
-    { move: lastMove, cls: 'bg-forest/22' },
+  const tints: { move: { from: string; to: string } | null | undefined; cls: string; fromCls?: string }[] = [
+    ...(recentMoves
+      ? recentMoves.map((m) => ({ move: m, cls: RECENT_CLS[m.side].to, fromCls: RECENT_CLS[m.side].from }))
+      : [{ move: lastMove, cls: 'bg-forest/22' }]),
     { move: hintMove, cls: 'bg-moss/30' },
     { move: wrongMove, cls: 'bg-clay/30' },
   ]
@@ -278,7 +298,12 @@ export const Board = ({
                       (t, i) =>
                         t.move &&
                         (t.move.from === square || t.move.to === square) && (
-                          <span key={i} className={`pointer-events-none absolute inset-0 ${t.cls}`} />
+                          <span
+                            key={i}
+                            className={`pointer-events-none absolute inset-0 ${
+                              t.move.from === square && t.fromCls ? t.fromCls : t.cls
+                            }`}
+                          />
                         ),
                     )}
                     {checkSquare === square && (

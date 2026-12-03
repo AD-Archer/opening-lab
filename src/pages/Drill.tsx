@@ -13,14 +13,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { Chess } from 'chess.js'
+import { Chess, type Square } from 'chess.js'
 import { Check, Ellipsis } from 'lucide-react'
 import { useApp } from '../App'
 import { OPENINGS, cardsForOpening, getOpening, getTree } from '../lib/store'
 import { newCard, review as applyReview, gradeAnswer } from '../lib/srs'
 import { cardKey, normalizeSan, sanMatches, type OpeningTree } from '../lib/tree'
 import type { CardState, Grade, Opening } from '../lib/types'
-import { Board } from '../components/Board'
+import { Board, type RecentMove } from '../components/Board'
 import { GradeButton, Progress, Spinner } from '../components/ui'
 import { MoveTheory, PrincipleChip } from '../components/Theory'
 import { clueFor, type Clue } from '../lib/hints'
@@ -230,6 +230,35 @@ const shownAfterAnswer = (
   return { fen: fenAfter(next.fen, next.san), lastMove: moveSquares(next.fen, next.san) }
 }
 
+/**
+ * The latest move by each side that led to `fen`, colored by who played it, so
+ * both halves of the exchange stay marked when the reply lands at once.
+ *
+ * Read off the line: the position is found among the line's plies and the two
+ * plies before it are the moves. When the user played a book move the line
+ * does not follow, the position is not in the line, so it falls back to the
+ * single move the session knows about.
+ */
+const recentMovesFor = (
+  line: Line | undefined,
+  fen: string,
+  fallback: { from: string; to: string } | null,
+): RecentMove[] => {
+  const plies = line?.plies ?? []
+  const k = plies.findIndex((p) => samePosition(fenAfter(p.fen, p.san), fen))
+  if (k < 0) {
+    if (!fallback) return []
+    const piece = new Chess(fen).get(fallback.to as Square)
+    return piece ? [{ ...fallback, side: piece.color }] : []
+  }
+  return plies
+    .slice(Math.max(0, k - 1), k + 1)
+    .flatMap((p) => {
+      const m = moveSquares(p.fen, p.san)
+      return m ? [{ ...m, side: new Chess(p.fen).turn() }] : []
+    })
+}
+
 /* ----------------------------------------------------------------- pacing */
 
 // Base waits in ms at normal speed for the opponent's reply. Replying after
@@ -257,14 +286,15 @@ const REDUCED_WAIT: Record<Wait, number> = {
 const waitMs = (wait: Wait, mode: Mode, speed: Speed, reduced: boolean) =>
   reduced ? REDUCED_WAIT[wait] : Math.round(BASE_WAIT[wait][mode] * SPEED_SCALE[speed])
 
+// the chosen pace survives a reload
 const SPEED_KEY = 'opening-lab:drillspeed:v1'
 const SPEEDS: Speed[] = ['snappy', 'normal', 'study']
 const isSpeed = (v: string | null): v is Speed => !!v && (SPEEDS as string[]).includes(v)
 
 const loadSpeed = (): Speed => {
   try {
-    const raw = localStorage.getItem(SPEED_KEY)
-    return isSpeed(raw) ? raw : 'normal'
+    const v = localStorage.getItem(SPEED_KEY)
+    return isSpeed(v) ? v : 'normal'
   } catch {
     return 'normal'
   }
@@ -274,48 +304,14 @@ const saveSpeed = (speed: Speed) => {
   try {
     localStorage.setItem(SPEED_KEY, speed)
   } catch {
-    /* private mode — the session still respects the choice */
+    // private mode / storage full: the pace just doesn't persist
   }
 }
 
-/*
- * The confirmation beat after a correct move.
- *
- * This number is NOT the whole answer to "it moves on too fast". A beat that is
- * silent and automatic feels abrupt no matter how long it is, so the beat is
- * accompanied by two things that matter more than the duration (see BeatRule and
- * the beat-skip listeners): a thin rule that visibly fills over the beat, so the
- * transition can be seen coming, and an instant skip on any key/tap, so a fast
- * user is never held back. Long enough to read the move, skippable for flow.
- *
- * normal went 450 -> 900: the user's actual complaint was that the confirmation
- * was gone before it registered.
- */
+// The optional confirmation beat after a correct move (Auto-next, off by
+// default). Only ever skippable, never the sole way on: see AGENTS.md pacing.
 const CONTINUE_MS: Record<Speed, number> = { snappy: 250, normal: 900, study: 1800 }
-
-/*
- * Reduced motion removes the animation, not the beat. The wait no longer exists
- * to pace a moving rule, it exists to let the written confirmation be read — and
- * the static "Next" affordance needs at least as long to register as a filling
- * one. The beat is skippable in every mode, so a longer duration never traps
- * anyone.
- */
 const continueMs = (speed: Speed) => CONTINUE_MS[speed]
-
-/*
- * The line boundary.
- *
- * Same contract as the confirmation beat — visible, brief, skippable by any key
- * or tap — but with one more job: it has to be impossible to miss that a line
- * ended and a different one is starting. 900ms is long enough to read "Line 1
- * complete" and the notation strip; the hand-off below it names the next line's
- * first moves so the information is there even if the beat is skipped.
- *
- * It is not a modal: nothing here needs dismissing to continue, and the beat
- * carries on by itself even if the user does nothing.
- */
-const LINE_MS: Record<Speed, number> = { snappy: 700, normal: 1300, study: 2200 }
-const lineMs = (speed: Speed) => LINE_MS[speed]
 
 /*
  * History review.
@@ -1370,25 +1366,8 @@ export default function Drill() {
 
   /* ------------------------------------------------ the line boundary */
 
-  // The boundary is a beat, not a step: it carries itself on after LINE_MS and
-  // is skipped by the same listeners as the confirmation beat. Nothing here
-  // waits for a person, so a fast user is never held up.
-  const boundaryLive = s.phase === 'lineDone' && !!s.boundary
-
-  useEffect(() => {
-    if (!boundaryLive) return
-    const startedAt = performance.now()
-    const t = window.setTimeout(
-      () => {
-        const cur = sRef.current
-        if (cur.phase !== 'lineDone') return
-        devLog({ event: 'boundary-end', by: 'timer', at: Math.round(performance.now() - startedAt) })
-        keyActions.current.advance()
-      },
-      reduced ? Math.round(lineMs(speed) * 0.7) : lineMs(speed),
-    )
-    return () => window.clearTimeout(t)
-  }, [boundaryLive, s.index, speed, reduced])
+  // No timer here: the hand-off waits for a move, the Next line button or
+  // Space/Enter. A card that dissolved after 1.3s was the reason it went unseen.
 
   /* ------------------------------------------------------- blitz clock */
 
@@ -1519,7 +1498,7 @@ export default function Drill() {
    * meanings: hold to stay, release to go.
    */
   useEffect(() => {
-    if (!beatLive && !boundaryLive) return
+    if (!beatLive) return
     const TAP_SLOP = 10
     const HOLD_MS = 220
     let down: { id: number; x: number; y: number } | null = null
@@ -1572,7 +1551,7 @@ export default function Drill() {
       window.removeEventListener('pointerup', onUp, true)
       window.removeEventListener('pointercancel', onCancel, true)
     }
-  }, [beatLive, boundaryLive, s.phase, s.ply, s.index])
+  }, [beatLive, s.phase, s.ply, s.index])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1627,7 +1606,7 @@ export default function Drill() {
       }
       // The line boundary: any key lands the hand-off, exactly like the beat.
       if (cur.phase === 'lineDone') {
-        if (!BEAT_SKIP_EXEMPT.has(e.key)) {
+        if (e.key === ' ' || e.key === 'Enter' || e.key === 'n' || e.key === 'N') {
           e.preventDefault()
           keyActions.current.advance()
         }
@@ -1705,6 +1684,13 @@ export default function Drill() {
     reviewing && line && historyPly && history
       ? (line.plies[history.at + 1]?.fen ?? fenAfter(historyPly.fen, historyPly.san))
       : undefined
+
+  // each side's latest move on the drawn position, amber for White, blue for Black
+  const shownFen = historyFen ?? s.boardFen
+  const recentMoves = useMemo(
+    () => recentMovesFor(line, shownFen, reviewing ? null : s.lastMove),
+    [line, shownFen, reviewing, s.lastMove],
+  )
 
   // The board is live in EVERY phase. This is the interaction contract in
   // AGENTS.md: nothing stops the user from using the board during practice.
@@ -2049,13 +2035,28 @@ export default function Drill() {
               reviewing started; the affordance lives in the fixed-height strip
               below instead, which the board's box does not react to at all.
             */}
-            <div className="board-frame">
+            <div className="board-frame relative">
+              {s.phase === 'lineDone' && s.boundary && !reviewing && (
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-x-0 top-1/2 z-10 -translate-y-1/2 ${reduced ? '' : 'animate-pop'}`}
+                >
+                  <div className="mx-auto w-fit rounded-[3px] bg-forest px-5 py-2.5 text-center text-paper shadow-[0_4px_16px_rgba(23,21,18,0.35)]">
+                    <p className="font-serif text-[22px] leading-tight font-[600]">
+                      {s.boundary.last ? 'All lines complete' : 'Line complete'}
+                    </p>
+                    <p className="font-sans text-[12.5px] text-paper/80">
+                      {s.boundary.lineNo} of {s.boundary.lineCount}
+                    </p>
+                  </div>
+                </div>
+              )}
               <Board
                 fen={historyFen ?? s.boardFen}
                 orientation={opening?.side ?? 'white'}
                 onMove={onBoardMove}
                 enabled={canPlay}
-                lastMove={reviewing ? null : s.lastMove}
+                recentMoves={recentMoves}
                 wrongMove={reviewing ? null : s.wrongMove}
                 hintMove={reviewing ? null : s.hintMove}
                 shake={!reduced && !reviewing && !!s.wrongMove}
@@ -2160,7 +2161,7 @@ export default function Drill() {
               onStep={stepHistory}
             />
           ) : s.phase === 'lineDone' && s.boundary ? (
-            <BoundaryCard boundary={s.boundary} speed={speed} reduced={reduced} onNext={advanceLine} />
+            <BoundaryCard boundary={s.boundary} reduced={reduced} onNext={advanceLine} />
           ) : (
             <PromptCard
               phase={s.phase}
@@ -2330,106 +2331,95 @@ const SpeedControl = ({ speed, onChange }: { speed: Speed; onChange: (s: Speed) 
 /**
  * The line boundary.
  *
- * Finishing a line used to be nothing: the next rep started in the same frame as
- * the last one ended, so the user could not tell that a rep was complete or that
- * a different line was under way. This is that moment given a shape — a
- * short beat (LINE_MS, scaled by the speed setting) that says what finished,
- * shows the line that was just played, and names the first moves of what is
- * next.
+ * Finishing a line is a real moment, so it gets a block that cannot be missed:
+ * filled in the brand green, a large heading, the run of lines so far, and the
+ * first moves of what comes next. It replaces the prompt card in the same slot,
+ * so the board never moves, and a banner over the board (pointer-events: none)
+ * says the same thing where the eyes already are.
  *
- * It is deliberately not a modal. The panel replaces the prompt card in the same
- * fixed slot, so the board never moves; the heading is the acknowledgement, the
- * hand-off is one line underneath, and the whole thing dismisses itself. A tap
- * or any unexempt key lands it early, and the Next button is a plain control for
- * a slower user. Nothing is required to escape it.
+ * It waits. Nothing here is on a timer: a move on the board, the button, or
+ * Space/Enter carries on (AGENTS.md: feedback stays until acknowledged).
  */
 const BoundaryCard = ({
   boundary,
-  speed,
   reduced,
   onNext,
 }: {
   boundary: Boundary
-  speed: Speed
   reduced: boolean
   onNext: () => void
-}) => {
-  const moves = boundary.sans.join(' ')
-  return (
-    <section
-      data-boundary=""
-      aria-live="polite"
-      className={`${reduced ? '' : 'animate-pop'} border-t-2 border-moss pt-3`}
-    >
-      <div className="flex items-center justify-between gap-3">
-        <p className="font-serif text-[20px] leading-[1.25] font-[550] text-moss">
-          {boundary.last ? 'Last line complete' : 'Line complete'}
+}) => (
+  <section
+    data-boundary=""
+    aria-live="polite"
+    className={`${reduced ? '' : 'animate-pop'} rounded-[3px] bg-forest px-4 py-4 text-paper shadow-[0_2px_10px_rgba(23,21,18,0.18)]`}
+  >
+    <div className="flex items-center gap-3">
+      <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-paper text-forest">
+        <Check className="size-5" strokeWidth={2.5} aria-hidden />
+      </span>
+      <div className="min-w-0">
+        <p className="font-serif text-[24px] leading-[1.15] font-[600]">
+          {boundary.last ? 'All lines complete' : 'Line complete'}
         </p>
-        <span className="flex shrink-0 items-center gap-1.5 rounded-[2px] border border-moss/40 px-2 py-0.5 font-sans text-[13px] font-medium text-moss">
-          <Check className="size-3.5" aria-hidden />
-          {boundary.lineNo} of {boundary.lineCount}
-        </span>
+        <p className="truncate font-sans text-[13px] text-paper/80">
+          {boundary.openingName} · line {boundary.lineNo} of {boundary.lineCount}
+        </p>
       </div>
+    </div>
 
-      <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
-        {boundary.openingName}, {boundary.sans.length} moves.
-      </p>
+    {/* one pip per line: done, this one, still to come */}
+    <div className="mt-3 flex gap-1" aria-hidden="true">
+      {Array.from({ length: boundary.lineCount }, (_, i) => (
+        <span
+          key={i}
+          className={`h-1.5 flex-1 rounded-full ${i < boundary.lineNo ? 'bg-paper' : 'bg-paper/25'}`}
+        />
+      ))}
+    </div>
 
-      {/* the line that was just answered, in notation */}
-      <p className="notation mt-1 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-ink-2">
-        {moves}
-      </p>
+    <p className="notation mt-3 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-paper/85!">
+      {boundary.sans.join(' ')}
+    </p>
 
-      {/* the hand-off: what is starting, by its first moves rather than a number */}
+    <p className="mt-3 border-t border-paper/25 pt-3 font-serif text-[15px] leading-normal">
       {boundary.last ? (
-        <p className="mt-3 border-t-2 border-rule pt-3 font-serif text-[14px] leading-normal text-ink-2">
-          That&rsquo;s all {boundary.lineCount} lines — {boundary.correct} of {boundary.scored} correct.
-        </p>
+        <>
+          {boundary.correct} of {boundary.scored} correct across {boundary.lineCount} lines.
+        </>
       ) : (
-        <p className="mt-3 border-t-2 border-rule pt-3 font-serif text-[14px] leading-normal text-ink-2">
-          Next: line {(boundary.nextIndex ?? 0) + 1} of {boundary.lineCount}
+        <>
+          Next: line {(boundary.nextIndex ?? 0) + 1}
           {boundary.nextSans && boundary.nextSans.length > 0 && (
             <>
               {' — '}
-              <span className="notation">
+              <span className="notation text-paper">
                 {boundary.nextSans.map((san, i) => (
                   <span key={i}>
-                    {i % 2 === 0 && <span className="notation-no">{Math.floor(i / 2) + 1}.</span>}
+                    {i % 2 === 0 && (
+                      <span className="notation-no text-paper/60">{Math.floor(i / 2) + 1}.</span>
+                    )}
                     {san}{' '}
                   </span>
                 ))}
               </span>
             </>
           )}
-        </p>
+        </>
       )}
+    </p>
 
-      <div className="mt-3">
-        <button type="button" data-next="" onClick={onNext} className="btn-ghost min-h-11 w-full">
-          {boundary.last ? 'See the summary' : 'Next line'}
-        </button>
-      </div>
-
-      {/*
-        The same visible-beat idea as the confirmation rule: a hairline that
-        fills over exactly LINE_MS, so the hand-off can be seen coming and can be
-        ended early. Keyframes are inline (`@keyframes` cannot be added without
-        touching the stylesheet, which this change does not own).
-      */}
-      <style>{'@keyframes boundary-fill{from{width:0%}to{width:100%}}'}</style>
-      <div className="mt-2 h-[2px] w-full overflow-hidden bg-rule" aria-hidden="true">
-        <div
-          className="h-full bg-moss"
-          style={
-            reduced
-              ? { width: '100%' }
-              : { animation: `boundary-fill ${lineMs(speed)}ms linear forwards` }
-          }
-        />
-      </div>
-    </section>
-  )
-}
+    <button
+      type="button"
+      data-next=""
+      onClick={onNext}
+      className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-[3px] bg-paper font-sans text-[15px] font-semibold text-forest transition-colors hover:bg-paper-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-paper"
+    >
+      {boundary.last ? 'See the summary' : 'Next line'}
+      <kbd className="font-sans text-[11px] font-medium text-forest/70">Space</kbd>
+    </button>
+  </section>
+)
 
 /**
  * Reviewing a move already played.
