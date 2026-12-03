@@ -16,6 +16,7 @@
 //                 "governing law", with your jurisdiction.
 import type { JSX, ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
+import { PAGE_SEO, Seo } from '../components/Seo'
 import { useAuth } from '../lib/auth-context'
 
 const PRIVACY_EMAIL = 'privacy@example.com'
@@ -562,6 +563,8 @@ export default function Legal(): JSX.Element {
 
   return (
     <div className="flex min-h-full flex-col break-words">
+      {/* One component, two documents: the route picks the metadata. */}
+      <Seo {...(pathname === '/privacy' ? PAGE_SEO.privacy : PAGE_SEO.terms)} />
       <header className="border-b border-rule-2">
         <div className="sheet flex items-center justify-between gap-3 py-3 md:py-4">
           <Link
@@ -596,26 +599,35 @@ export default function Legal(): JSX.Element {
 
               <div className="mt-2 max-w-[68ch]">
                 {doc.sections.map((s, i) => (
-                  <section key={s.id} className="border-b border-rule py-7 last:border-b-0">
-                    <h2
-                      id={s.id}
-                      className="group scroll-mt-8 font-serif text-[20px] leading-[1.25] font-[550] text-ink"
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="mr-2 font-sans text-[12px] align-middle tabular-nums text-ink-4"
+                  <section
+                    key={s.id}
+                    aria-labelledby={s.id}
+                    className="border-b border-rule py-7 last:border-b-0"
+                  >
+                    {/* The anchor link lives beside the heading, not inside it. Inside,
+                        its "#" became part of the heading's accessible name and of the
+                        document outline a crawler reads ("1Free, and staying free#"). */}
+                    <div className="group flex items-baseline gap-2">
+                      <h2
+                        id={s.id}
+                        className="scroll-mt-8 font-serif text-[20px] leading-[1.25] font-[550] text-ink"
                       >
-                        {i + 1}
-                      </span>
-                      {s.title}
+                        <span
+                          aria-hidden="true"
+                          className="mr-2 font-sans text-[12px] align-middle tabular-nums text-ink-4"
+                        >
+                          {i + 1}
+                        </span>
+                        {s.title}
+                      </h2>
                       <a
                         href={`#${s.id}`}
                         aria-label={`Link to ${s.title}`}
-                        className="ml-2 font-sans text-[12px] text-ink-4 no-underline opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:text-forest focus-visible:opacity-100"
+                        className="font-sans text-[12px] text-ink-4 no-underline opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:text-forest focus-visible:opacity-100"
                       >
                         #
                       </a>
-                    </h2>
+                    </div>
                     <div className="mt-2.5 font-serif text-[16px] leading-[1.65] text-ink">
                       {s.body}
                     </div>

@@ -2,6 +2,9 @@
 
 set shell := ["bash", "-lc"]
 
+# Recipes that touch files assume they run from the project root, which is where
+# `just` lives — `just` does not change directory on its own.
+
 _default:
     @just --list
 
@@ -40,6 +43,15 @@ typecheck:
 check: typecheck check-openings
     @echo "all checks passed"
 
+# Verify the SEO surface of a running instance (start one with `just run` first)
+check-seo:
+    @node scripts/verify-seo.mjs
+
+# Regenerate the icons and the 1200×630 social card from DESIGN.md's palette
+# (needs chromium + puppeteer-core; see the script header)
+brand:
+    @node scripts/make-brand-assets.mjs
+
 # Import your games from chess.com + lichess (uses usernames from Settings)
 sync:
     @read -p "chess.com username (blank to skip): " cc; \
@@ -74,3 +86,39 @@ setup:
 clean:
     @rm -rf dist node_modules/.vite
     @echo "cleaned"
+
+# ---------------------------------------------------------------- containers
+#
+# These expect a `.env` next to the justfile: `cp .env.example .env` and fill
+# in POSTGRES_PASSWORD and VITE_SITE_URL first. See DEPLOY.md.
+
+# Build the production image
+docker-build site="":
+    # VITE_SITE_URL comes from .env unless it is passed as an argument:
+    #   just docker-build
+    #   just docker-build https://chess.example.org
+    @if [ ! -f .env ]; then echo "no .env — cp .env.example .env first" >&2; exit 1; fi
+    @if [ -n "{{site}}" ]; then \
+       echo "baking VITE_SITE_URL={{site}}"; \
+       VITE_SITE_URL="{{site}}" docker compose build app; \
+     else \
+       docker compose build app; \
+     fi
+
+# Start app + Postgres in the background, building if needed
+docker-up:
+    @if [ ! -f .env ]; then echo "no .env — cp .env.example .env first" >&2; exit 1; fi
+    @docker compose up -d --build
+    @echo "→ http://localhost:8787"
+
+# Stop the stack, keeping the Postgres volume
+docker-down:
+    @docker compose down
+
+# Follow the app's logs
+logs:
+    @docker compose logs -f app
+
+# Follow both services
+logs-all:
+    @docker compose logs -f

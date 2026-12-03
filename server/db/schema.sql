@@ -173,3 +173,33 @@ CREATE TABLE IF NOT EXISTS training_state (
   last_trained_at BIGINT,
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Grouped triage queue (GET /requests/groups) and the bulk routes. The grouped
+-- query scans pending + accepted rows by ECO and falls back to the lowercased
+-- opening name when there is no ECO; by-eco updates filter on (eco, status).
+-- idx_requests_eco alone cannot narrow by status, and the name fallback has no
+-- index at all.
+CREATE INDEX IF NOT EXISTS idx_requests_eco_status ON opening_requests(eco, status);
+CREATE INDEX IF NOT EXISTS idx_requests_open_name
+  ON opening_requests (lower(trim(opening)))
+  WHERE eco = '' AND status IN ('pending', 'accepted');
+
+-- The practice queue. Starring an opening is how a person says "this is one of
+-- mine, put it in front of me". Deliberately not a column on `settings`: the
+-- home page reads it on every load, the library writes one row per click, and a
+-- JSONB blob would make both an unpack-and-rewrite.
+--
+-- `created_at` is the recency key GET /api/starred orders by, so the queue reads
+-- in the order it was built. `opening_id` is the same slug the frontend bundle
+-- and `cards.opening_id` use; the server validates its shape but not its
+-- existence, because the library only exists client-side.
+CREATE TABLE IF NOT EXISTS starred_openings (
+  user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  opening_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, opening_id)
+);
+-- Newest-first listing for one user. The PK already covers (user_id, opening_id)
+-- lookups, but not the sort GET /api/starred does.
+CREATE INDEX IF NOT EXISTS idx_starred_user_recent
+  ON starred_openings(user_id, created_at DESC);

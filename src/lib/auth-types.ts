@@ -93,10 +93,62 @@ export interface StreakSnapshot {
 /** What the home page needs to decide what to put in front of you. */
 export interface TrainingSuggestion {
   openingId: string
-  /** why we picked it, shown under the board */
-  reason: 'last-trained' | 'weakest-from-games' | 'most-due' | 'starter'
+  /**
+   * why we picked it, shown under the board. `starred` is the practice queue
+   * winning: a starred opening with cards due outranks one that merely has
+   * more of them (see server/routes/stats.js).
+   */
+  reason: 'last-trained' | 'weakest-from-games' | 'most-due' | 'starred' | 'starter'
   /** a sentence explaining the pick in plain English */
   why: string
   lastTrainedAt: number | null
   dueCount: number
+}
+
+/** What an admin can do to a request in bulk; each maps to one status. */
+export type RequestBulkAction = 'accept' | 'decline' | 'ship' | 'reset'
+
+/** Counts of every status among the requests sharing a group key, history included. */
+export interface RequestGroupStatuses {
+  pending: number
+  accepted: number
+  declined: number
+  shipped: number
+}
+
+/**
+ * One row of the grouped triage queue: everyone asking for the same opening.
+ * Aggregate only — no user id, email or per-person game count, same promise as
+ * DemandRow. `count`, the dates and `requestIds` cover the actionable
+ * (pending + accepted) rows; `statuses` covers all of them.
+ */
+export interface RequestGroup {
+  /** the ECO code, or the lowercased opening name when there is none */
+  key: string
+  /** '' for a group keyed by opening name */
+  eco: string
+  openingName: string
+  side: 'white' | 'black'
+  count: number
+  distinctUsers: number
+  /** sum over distinct requesters of their own games in the ECO; 0 without an ECO */
+  totalGames: number
+  avgWinRate: number | null
+  statuses: RequestGroupStatuses
+  firstRequestedAt: string
+  lastRequestedAt: string
+  /** every actionable request id in the group, oldest first, never truncated */
+  requestIds: number[]
+}
+
+/** What a bulk-by-id call changed. `skipped` = ids that matched no request. */
+export interface RequestBulkResult {
+  updated: number
+  skipped: number
+  requests: OpeningRequest[]
+}
+
+/** Same, for the by-ECO call; `skipped` = rows the onlyPending filter left alone. */
+export interface RequestEcoBulkResult extends RequestBulkResult {
+  eco: string
 }

@@ -5,11 +5,21 @@ node_modules/
 dist/
 *.local
 
+# secrets — .env.example is the template and IS committed; everything else that
+# could hold a real value is not. `cp .env.example .env` produces the ignored one.
+.env
+.env.*
+!.env.example
+
 # database — yours, never commit it
 data/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+backups/
+*.dump
 
 # research scratch
 .research/

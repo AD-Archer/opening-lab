@@ -9,9 +9,13 @@
     "dev:api": "node --watch server/index.js",
     "dev:web": "vite",
     "build": "vite build",
-    "start": "NODE_ENV=production node server/index.js",
+    "start": "NODE_ENV=production node --env-file-if-exists=.env server/index.js",
+    "serve": "node server/index.js",
     "openings:verify": "node scripts/verify-openings.mjs",
     "smoke": "node scripts/smoke.mjs",
+    "seo:check": "node scripts/verify-seo.mjs",
+    "migrate:sqlite": "node server/db/migrate-sqlite.js",
+    "brand": "node scripts/make-brand-assets.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

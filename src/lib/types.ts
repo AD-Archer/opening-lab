@@ -41,8 +41,14 @@ export interface Opening {
   lines: string[]
   /** rough learning order within the library */
   difficulty: 1 | 2 | 3
-  /** short labels for filtering, e.g. ["sharp", "gambit"] */
+  /** short labels for display, e.g. ["sharp", "gambit"] */
   tags: string[]
+  /**
+   * Structured classification for filtering. Every opening must declare one
+   * value in each dimension — freeform tags are for display, facets are for
+   * narrowing. See scripts/verify-openings.mjs, which enforces the vocabulary.
+   */
+  facets: Facets
   /** optional per-move coaching notes, keyed by the move's index in the line */
   notes?: Record<string, string>
 }
@@ -141,4 +147,57 @@ export interface Settings {
   soundOn: boolean
   boardTheme: 'slate' | 'green' | 'walnut'
   showCoordinates: boolean
+}
+
+/* ------------------------------------------------------------------ facets */
+
+/**
+ * How the position actually behaves. This is the axis players care about most
+ * and the one the old `tags` array handled worst (one "open" out of 14).
+ */
+export type Structure =
+  | 'open' // centre gets cleared early, pieces fly
+  | 'semi-open' // one central pawn traded, files open
+  | 'closed' // locked pawn chain, slow maneuvering
+  | 'semi-closed' // cramped but not locked
+  | 'asymmetrical' // unbalanced pawn skeletons by design
+
+/** What kind of player it rewards. */
+export type Style =
+  | 'tactical' // concrete calculation, forcing lines
+  | 'positional' // slow improvement, prophylaxis
+  | 'solid' // low risk, equalize and grind
+  | 'aggressive' // aims for the attack
+  | 'universal' // works either way
+
+/** How the opening is built, not how it feels. */
+export type Method =
+  | 'gambit' // offers material for time/space
+  | 'system' // same setup regardless of opponent
+  | 'mainline' // the classical, heavily analyzed tries
+  | 'hypermodern' // concedes the centre, attacks it later
+  | 'counterattack' // invites overextension, then hits back
+
+/** How much memorization it demands at club level. */
+export type TheoryLoad = 'light' | 'moderate' | 'heavy'
+
+/** Pawn skeletons you will actually have to play. */
+export type PawnStructure =
+  | 'fixed-center'
+  | 'tension'
+  | 'iqp' // isolated queen's pawn
+  | 'hanging-pawns'
+  | 'fianchetto'
+  | 'doubled-pawns'
+  | 'space-grab'
+  | 'symmetrical'
+
+export interface Facets {
+  structure: Structure
+  style: Style
+  method: Method
+  theory: TheoryLoad
+  pawns: PawnStructure[]
+  /** true when both sides get the same kind of position */
+  symmetrical: boolean
 }

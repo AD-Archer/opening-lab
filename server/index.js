@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { healthCheck, migrate } from './db/pg.js'
+import { healthCheck, migrate, pool } from './db/pg.js'
 import { optionalAuth, pruneSessions } from './lib/auth.js'
 import { fail, log, logError } from './lib/http.js'
 import authRoutes from './routes/auth.js'
@@ -18,6 +18,7 @@ import cardRoutes from './routes/cards.js'
 import gameRoutes from './routes/games.js'
 import requestRoutes from './routes/requests.js'
 import settingsRoutes from './routes/settings.js'
+import starredRoutes from './routes/starred.js'
 import statsRoutes from './routes/stats.js'
 import syncRoutes from './routes/sync.js'
 
@@ -59,6 +60,9 @@ app.use((_req, res, next) => {
   res.set('Referrer-Policy', 'strict-origin-when-cross-origin')
   res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
   res.set('Cross-Origin-Opener-Policy', 'same-origin')
+  // A shared cache (or a gzip-aware proxy in front of this) must not hand a
+  // gzipped body to a client that did not ask for one.
+  res.set('Vary', 'Accept-Encoding')
   if (IS_PROD) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
   next()
 })
@@ -90,6 +94,7 @@ api.use('/cards', cardRoutes)
 api.use('/games', gameRoutes)
 api.use('/sync', syncRoutes)
 api.use('/stats', statsRoutes)
+api.use('/starred', starredRoutes)
 api.use('/requests', requestRoutes)
 
 api.use((_req, res) => fail(res, 404, 'no such endpoint', 'not_found'))
@@ -100,6 +105,14 @@ app.use('/api', api)
 
 const dist = resolve(root, 'dist')
 if (existsSync(dist)) {
+  // Vite has no compression middleware of its own and this project has no
+  // `compression` dependency (deliberately: one fewer package in the runtime
+  // image). So instead of negotiating Content-Encoding here, every static
+  // response advertises `Vary: Accept-Encoding` and leaves the gzip/brotli work
+  // to whatever sits in front — Caddy, nginx, a CDN, or the reverse proxy in the
+  // compose file. Without a proxy, bodies go out uncompressed, which is correct
+  // but larger; see DEPLOY.md, "Compression".
+
   // Hashed assets are content-addressed: cache them forever.
   app.use(
     '/assets',
@@ -109,15 +122,76 @@ if (existsSync(dist)) {
       fallthrough: true,
     }),
   )
-  // Everything else (pieces/, favicon) gets a short cache.
+
+  // Crawler and PWA files. Mounted BEFORE the SPA fallback below, for the same
+  // reason /assets is: a request for /robots.txt must never be answered with
+  // index.html. These are served with res.sendFile rather than through
+  // express.static, because express.static owns the Cache-Control header
+  // (from its maxAge option) and will overwrite anything set before it — three
+  // explicit routes are clearer than fighting that, and there are only three.
+  //
+  //   robots.txt, sitemap.xml — rewritten at build time with VITE_SITE_URL
+  //   manifest.webmanifest    — stable for as long as the icons are
+  //
+  // A day of cache plus a week of stale-while-revalidate: a crawler refetches
+  // eventually, a visitor never waits, and a deploy does not need a purge.
+  const CRAWLER_CACHE = 'public, max-age=86400, stale-while-revalidate=604800'
+  const CRAWLERS = [
+    ['/robots.txt', 'text/plain; charset=utf-8'],
+    // A sitemap served as text/html is rejected outright by some validators; be
+    // explicit rather than trusting the mime table.
+    ['/sitemap.xml', 'application/xml; charset=utf-8'],
+    ['/manifest.webmanifest', 'application/manifest+json; charset=utf-8'],
+  ]
+  for (const [path, type] of CRAWLERS) {
+    app.get(path, (_req, res, next) => {
+      res.set('Cache-Control', CRAWLER_CACHE)
+      res.type(type)
+      res.sendFile(resolve(dist, path.slice(1)), (err) => {
+        // No copy in dist/: a real 404, not the shell with a 200. A soft 404 is
+        // how a crawler ends up indexing HTML for /robots.txt.
+        if (err) next(err)
+      })
+    })
+  }
+
+  // Brand assets: the icons directory and the social card. Content-stable, so a
+  // month of cache, immutable. Mounted by directory (not by file path) because
+  // express.static strips the mount prefix before looking up the file.
+  const BRAND_CACHE = 'public, max-age=2592000, immutable'
+  app.use(
+    '/icons',
+    express.static(resolve(dist, 'icons'), {
+      index: false,
+      maxAge: '30d',
+      immutable: true,
+      fallthrough: true,
+    }),
+  )
+  app.get('/og-image.png', (_req, res, next) => {
+    res.set('Cache-Control', BRAND_CACHE)
+    res.type('image/png')
+    res.sendFile(resolve(dist, 'og-image.png'), (err) => {
+      if (err) next(err)
+    })
+  })
+
+  // Everything else in dist/ (pieces/, the favicon) gets a short cache.
   app.use(express.static(dist, { index: false, maxAge: '1h' }))
 
   // index.html is the app shell: it must never be cached or a deploy strands
   // browsers on a stale bundle referencing deleted asset hashes.
-  app.get(/^(?!\/api).*/, (_req, res) => {
-    res.set('Cache-Control', 'no-store, must-revalidate')
-    res.sendFile(resolve(dist, 'index.html'))
-  })
+  //
+  // The negative lookahead excludes /api (JSON, never a document) and the three
+  // crawler files (already answered above), so a missing one of those 404s
+  // honestly instead of returning HTML with a 200.
+  app.get(
+    /^(?!\/api\b|\/robots\.txt$|\/sitemap\.xml$|\/manifest\.webmanifest$).*/,
+    (_req, res) => {
+      res.set('Cache-Control', 'no-store, must-revalidate')
+      res.sendFile(resolve(dist, 'index.html'))
+    },
+  )
 } else {
   // `npm run dev` serves the SPA from Vite, which proxies /api here. Anything
   // that falls through to this server is therefore a genuine 404 — /api is
@@ -157,14 +231,46 @@ async function main() {
     log(`opening-lab api on http://127.0.0.1:${PORT}  (db: postgres)`)
   })
 
-  const shutdown = (signal) => {
+  // Graceful shutdown, written for a container.
+  //
+  // Docker (and `docker compose down`, and a rolling deploy) sends SIGTERM, then
+  // SIGKILL after ten seconds. So: stop accepting connections, let in-flight
+  // requests finish, close the pool so Postgres sees a clean disconnect instead
+  // of a dropped socket, and only then exit. The image runs tini as PID 1 so
+  // this handler is actually reached rather than being the child of a shell
+  // that dies first; the code is correct either way. Verified: SIGTERM logs
+  // `[api] closed` and exits 0.
+  let closing = false
+  const shutdown = async (signal) => {
+    if (closing) return
+    closing = true
     log(`[api] ${signal}, shutting down`)
-    server.close(() => process.exit(0))
-    // Don't hang forever on keep-alive sockets.
-    setTimeout(() => process.exit(0), 5_000).unref()
+
+    // Hard stop if anything hangs (a stuck query, a socket that will not idle).
+    const hardStop = setTimeout(() => {
+      logError('[api] shutdown timed out, exiting')
+      process.exit(1)
+    }, 9_000)
+    hardStop.unref()
+
+    server.close(async () => {
+      try {
+        await pool.end()
+      } catch (err) {
+        logError('[api] pool did not close cleanly:', err?.message ?? err)
+      }
+      clearTimeout(hardStop)
+      log('[api] closed')
+      process.exit(0)
+    })
+
+    // Node 18+ closes idle keep-alive sockets on close(); ones mid-request are
+    // left alone so a review submission is not cut in half.
+    server.closeIdleConnections?.()
   }
-  process.on('SIGTERM', () => shutdown('SIGTERM'))
-  process.on('SIGINT', () => shutdown('SIGINT'))
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  process.on('SIGINT', () => void shutdown('SIGINT'))
 
   return server
 }

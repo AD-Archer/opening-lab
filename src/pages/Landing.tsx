@@ -8,9 +8,17 @@
 // The free-forever promise sits directly under the opening paragraph, before
 // the first call to action, and is set as a sentence in the reading face rather
 // than as a badge: it is a condition of using the thing, not a decoration on it.
+//
+// Search engines get the same page a reader does. The markup below is semantic
+// rather than decorative — one <h1>, a strict h2/h3 outline, <nav> around the
+// two runs of links, one-sentence link text (with visually hidden continuations
+// where the visible label is a single word like "Terms"), and a heading on every
+// <section> so the document has an outline even with the CSS off. Nothing here
+// changes a class or a layout value; the page looks exactly as it did.
 import type { JSX } from 'react'
 import { Link } from 'react-router-dom'
 import { Board } from '../components/Board'
+import { PAGE_SEO, Seo } from '../components/Seo'
 
 // The Italian Game after 1.e4 e5 2.Nf3 Nc6 3.Bc4, Black to move.
 const ITALIAN_FEN = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3'
@@ -45,9 +53,13 @@ const STEPS: { title: string; body: string }[] = [
   },
 ]
 
-const SectionHead = ({ title, line }: { title: string; line: string }) => (
+// The id lands on the <h2> so the surrounding <section> can point at it with
+// aria-labelledby; nothing about the header changes.
+const SectionHead = ({ id, title, line }: { id?: string; title: string; line: string }) => (
   <header className="mb-6 md:mb-8">
-    <h2 className="font-serif text-[28px] leading-[1.15] font-[550] text-ink">{title}</h2>
+    <h2 id={id} className="font-serif text-[28px] leading-[1.15] font-[550] text-ink">
+      {title}
+    </h2>
     <p className="mt-2 font-serif text-[16px] leading-[1.5] text-ink-3 italic">{line}</p>
   </header>
 )
@@ -68,10 +80,16 @@ export default function Landing(): JSX.Element {
 
   return (
     <div className="flex min-h-full flex-col break-words">
+      {/* Title, description, canonical, social card and the SoftwareApplication
+          graph for this route. Renders nothing. */}
+      <Seo {...PAGE_SEO.home} />
+
       {/* 1. Masthead */}
       <header className="border-b border-rule-2">
         <div className="sheet flex items-center justify-between gap-3 py-3 sm:gap-6 md:py-4">
           <div className="min-w-0">
+            {/* The site name, not a heading: the <h1> is the promise below. A second
+                heading here would make the outline start with furniture. */}
             <p className="font-serif text-[19px] leading-tight font-semibold whitespace-nowrap text-ink">
               Opening&thinsp;Lab
             </p>
@@ -82,15 +100,19 @@ export default function Landing(): JSX.Element {
           <nav aria-label="Account" className="flex shrink-0 items-center gap-3 whitespace-nowrap sm:gap-5">
             <Link
               to="/login"
+              title="Sign in to Opening Lab"
               className="inline-flex min-h-9 items-center font-sans text-[13px] text-ink-3 transition-colors hover:text-ink"
             >
               Sign in
+              <span className="sr-only"> to Opening Lab</span>
             </Link>
             <Link
               to="/register"
+              title="Create a free Opening Lab account"
               className="btn-primary !min-h-9 !py-1.5 max-[359px]:!px-2.5 max-[359px]:!text-[12.5px]"
             >
               Create account
+              <span className="sr-only"> — free, no trial and no paid tier</span>
             </Link>
           </nav>
         </div>
@@ -98,6 +120,8 @@ export default function Landing(): JSX.Element {
 
       <main className="flex-1">
         {/* 2. Hero */}
+        {/* No aria-labelledby here: the <h1> is the page's heading, and naming the
+            section after it would make a screen reader announce the promise twice. */}
         <section className="sheet pt-10 pb-14 md:pt-16 md:pb-20">
           <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:items-center lg:gap-16">
             <div className="order-1 min-w-0">
@@ -124,6 +148,27 @@ export default function Landing(): JSX.Element {
               </p>
             </div>
 
+            {/* The crawlable summary. Hidden from sighted readers because the three
+                sections below already say all of it at length; present in the DOM
+                because a summarising crawler only reads what is written down. It
+                states facts, all of which are true of the app as it stands. */}
+            <div className="sr-only">
+              <h2>What Opening Lab is</h2>
+              <p>
+                Opening Lab is a free chess opening trainer for club players. It drills the first
+                twelve moves of fourteen openings — the Italian Game, Scotch Game, Vienna Game,
+                London System, Queen&rsquo;s Gambit, English Opening and Ruy Lopez as White, and the
+                Caro-Kann, French Defense, Sicilian Najdorf, Scandinavian, King&rsquo;s Indian,
+                Nimzo-Indian and Slav Defense as Black — as 283 spaced-repetition positions, one
+                card per position rather than one per line. It imports your games from chess.com
+                and Lichess, or takes a pasted PGN, and groups them by the opening they actually
+                reach, so you can see which lines you face, how often, how you score in them, and
+                where your games leave the lines you have drilled. There is no engine review and no
+                blunder count: the gap it finds is a gap in your repertoire. It is free to use,
+                free forever, with no trial, no paid tier and no account limits.
+              </p>
+            </div>
+
             <figure className="order-2 min-w-0">
               <div className="mx-auto w-full max-w-[520px] lg:mr-0 lg:ml-auto">
                 <Board fen={ITALIAN_FEN} orientation="white" size="lg" enabled={false} />
@@ -136,9 +181,13 @@ export default function Landing(): JSX.Element {
         </section>
 
         {/* 3. What it does */}
-        <section className="sheet">
+        <section aria-labelledby="what-it-does" className="sheet">
           <div className="border-t border-rule-2 py-10 md:py-14">
-            <SectionHead title="What it actually does" line="Three things, in the order you will use them." />
+            <SectionHead
+              id="what-it-does"
+              title="What it actually does"
+              line="Three things, in the order you will use them."
+            />
             <dl className="border-t border-rule">
               {FEATURES.map((f) => (
                 <div
@@ -156,9 +205,13 @@ export default function Landing(): JSX.Element {
         </section>
 
         {/* 4. How it works */}
-        <section className="sheet">
+        <section aria-labelledby="how-it-works" className="sheet">
           <div className="pb-10 md:pb-14">
-            <SectionHead title="How it works" line="Three steps. The first one takes ten minutes." />
+            <SectionHead
+              id="how-it-works"
+              title="How it works"
+              line="Three steps. The first one takes ten minutes."
+            />
             <ol className="list-none border-t border-rule">
               {STEPS.map((s, i) => (
                 <li
@@ -185,9 +238,10 @@ export default function Landing(): JSX.Element {
 
         {/* 4b. Why it is free. No top rule: the last row of "how it works"
             already ruled the line above this one. */}
-        <section className="sheet">
+        <section aria-labelledby="why-free" className="sheet">
           <div className="pb-10 md:pb-14">
             <SectionHead
+              id="why-free"
               title="Why it is free"
               line="And why that is not going to change."
             />
@@ -214,10 +268,10 @@ export default function Landing(): JSX.Element {
         </section>
 
         {/* 5. Closing band */}
-        <section className="sheet">
+        <section aria-labelledby="start" className="sheet">
           <div className="flex flex-col gap-6 border-t border-rule-2 py-10 md:flex-row md:items-end md:justify-between md:gap-10 md:py-14">
             <div className="min-w-0">
-              <h2 className="font-serif text-[28px] leading-[1.15] font-[550] text-ink">
+              <h2 id="start" className="font-serif text-[28px] leading-[1.15] font-[550] text-ink">
                 Start with one opening.
               </h2>
               <p className="prose mt-2 font-serif text-[16px] leading-[1.55] text-ink-2">
@@ -237,21 +291,40 @@ export default function Landing(): JSX.Element {
           <p className="min-w-0 font-serif text-[12.5px] text-ink-3">
             Opening Lab. A drill room for the first twelve moves.
           </p>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-sans text-[11.5px] text-ink-3">
-            <Link to="/login" className="underline-offset-2 hover:text-ink hover:underline">
+          <nav
+            aria-label="Footer"
+            className="flex flex-wrap items-center gap-x-4 gap-y-1 font-sans text-[11.5px] text-ink-3"
+          >
+            <Link
+              to="/login"
+              title="Sign in to Opening Lab"
+              className="underline-offset-2 hover:text-ink hover:underline"
+            >
               Sign in
             </Link>
-            <Link to="/register" className="underline-offset-2 hover:text-ink hover:underline">
+            <Link
+              to="/register"
+              title="Create a free Opening Lab account"
+              className="underline-offset-2 hover:text-ink hover:underline"
+            >
               Create account
             </Link>
-            <Link to="/terms" className="underline-offset-2 hover:text-ink hover:underline">
-              Terms
+            <Link
+              to="/terms"
+              title="Opening Lab terms of service"
+              className="underline-offset-2 hover:text-ink hover:underline"
+            >
+              Terms<span className="sr-only"> of service</span>
             </Link>
-            <Link to="/privacy" className="underline-offset-2 hover:text-ink hover:underline">
-              Privacy
+            <Link
+              to="/privacy"
+              title="Opening Lab privacy policy"
+              className="underline-offset-2 hover:text-ink hover:underline"
+            >
+              Privacy<span className="sr-only"> policy</span>
             </Link>
             <span className="tabular-nums">{year}</span>
-          </div>
+          </nav>
         </div>
       </footer>
     </div>

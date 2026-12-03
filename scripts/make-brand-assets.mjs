@@ -24,6 +24,24 @@ const CHROMIUM = process.env.CHROMIUM ?? '/usr/bin/chromium'
 const PUPPETEER =
   process.env.PUPPETEER ?? '/tmp/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'
 
+// The domain printed on the card, read from the same variable everything else
+// uses (or .env), so a self-hosted build does not advertise someone else's host.
+const SITE_HOST = (() => {
+  const raw = process.env.VITE_SITE_URL
+  if (!raw) {
+    // No .env in this process: read it the way vite would, if it exists.
+    try {
+      const file = readFileSync(resolve(root, '.env'), 'utf8')
+      const hit = file.match(/^VITE_SITE_URL=(.+)$/m)
+      if (hit) return new URL(hit[1].trim().replace(/\/+$/, '')).host
+    } catch {
+      /* no .env — fall through to the default */
+    }
+    return 'opening-lab.tail103651.ts.net'
+  }
+  return new URL(raw.replace(/\/+$/, '')).host
+})()
+
 const { default: puppeteer } = await import(PUPPETEER)
 
 /* ------------------------------------------------------------------- palette */
@@ -109,10 +127,18 @@ const CARD_CSS = `
     display: block; width: 84px; height: 5px; background: ${FOREST}; margin: 20px 0 0;
   }
   .value {
-    margin: 26px 0 0; font-size: 30px; line-height: 1.28; color: ${INK_2};
-    max-width: 20ch; letter-spacing: -0.005em;
+    margin: 26px 0 0; font-size: 33px; line-height: 1.26; color: ${INK_2};
+    max-width: 22ch; letter-spacing: -0.006em;
   }
   .value em { font-style: italic; color: ${INK}; }
+  /* the score sheet of what is in it — ruled, like a table head */
+  .facts {
+    margin: 34px 0 0; padding: 14px 0 0; border-top: 1px solid ${RULE};
+    max-width: 400px; display: flex; gap: 30px;
+    font-family: 'Archivo', ui-sans-serif, system-ui, sans-serif;
+    font-size: 13px; color: ${INK_3}; letter-spacing: 0.01em;
+  }
+  .facts b { font-weight: 600; color: ${INK_2}; }
   .foot {
     margin-top: auto; padding: 0 0 46px;
     display: flex; align-items: baseline; gap: 18px;
@@ -205,10 +231,19 @@ function cardHtml() {
     <div class="left">
       <p class="kicker">A chess opening trainer</p>
       <h1 class="wordmark">Opening Lab<span class="rule"></span></h1>
-      <p class="value">Drill the opening.<br>Then find out what you <em>actually</em> play.</p>
+      <p class="value">
+        Drill the opening.<br>
+        Then find where your real<br>
+        games <em>leave the book</em>.
+      </p>
+      <p class="facts">
+        <span><b>14</b> openings</span>
+        <span><b>283</b> positions</span>
+        <span><b>0</b> engine reviews</span>
+      </p>
       <div class="foot">
         <span class="free">Free forever</span>
-        <span class="domain">opening-lab.tail103651.ts.net</span>
+        <span class="domain">${SITE_HOST}</span>
       </div>
     </div>
 

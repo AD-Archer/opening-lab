@@ -9,8 +9,9 @@
 //
 // Pacing: the drill should feel like a person replying, not like a page
 // loading. Every wait below is a base number (normal speed) that gets
-// multiplied by the user's speed choice; nothing waits "just because".
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+// multiplied by the user's speed choice; nothing waits without a reason.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Chess } from 'chess.js'
 import { Check, Ellipsis } from 'lucide-react'
@@ -21,19 +22,30 @@ import { cardKey, normalizeSan, sanMatches, type OpeningTree } from '../lib/tree
 import type { CardState, Grade, Opening } from '../lib/types'
 import { Board } from '../components/Board'
 import { GradeButton, Progress, Spinner } from '../components/ui'
-import { MoveTheory } from '../components/Theory'
+import { MoveTheory, PrincipleChip } from '../components/Theory'
+import { clueFor, type Clue } from '../lib/hints'
+import { getMoveTheory, getPrinciple } from '../data/theory'
 
 type Mode = 'guided' | 'blitz'
-type Phase = 'setup' | 'question' | 'feedback' | 'opponent' | 'done' | 'empty'
+type Phase =
+  | 'setup'
+  | 'question'
+  | 'retry'
+  | 'feedback'
+  | 'opponent'
+  /** a line just finished — an acknowledgement and a hand-off, never a modal */
+  | 'lineDone'
+  | 'done'
+  | 'empty'
 type Speed = 'snappy' | 'normal' | 'study'
 /**
- * Every wait the app itself owns, so reduced-motion can treat them one by one.
- * Exactly one is left: the opponent's reply.
+ * The session-level waits the app owns, so reduced-motion can treat them one
+ * by one. Only the opponent's reply lives here.
  *
- * There is deliberately no 'hint', 'correct' or 'wrong' entry. Feedback never
- * advances on a timer — reading the explanation IS the value of a hint, so a
- * clock on it defeats the point, and a correction nobody finished reading is a
- * miss twice. Feedback waits for the user (Next, Space/Enter).
+ * The confirmation beat after a correct move is a separate, opt-out timer (see
+ * CONTINUE_MS). There is deliberately no 'hint' or 'wrong' wait: a hint is
+ * reading material and a miss lands in 'retry' with the board live, so both
+ * stay until the user acts.
  */
 type Wait = 'opponent'
 
@@ -70,6 +82,40 @@ interface Feedback {
   expected: string
   grade: Grade
   interval: number
+  /** wrong first, correct on the retry — celebrate the recovery, keep the lapse */
+  recovered: boolean
+  /** how many wrong attempts at this position (1 on the first miss) */
+  misses: number
+}
+
+/**
+ * The boundary between two practice lines.
+ *
+ * The drill used to run straight past the end of a line into the next one, so
+ * finishing a rep and starting another were the same invisible instant. This is
+ * everything the hand-off needs to say: what you just finished, how it went, and
+ * what is next — including the next line's first moves, because a line number
+ * on its own tells you nothing.
+ */
+interface Boundary {
+  /** where the finished line sat in the session */
+  lineIndex: number
+  lineNo: number
+  lineCount: number
+  openingName: string
+  /** the completed line, in SAN, for the notation strip */
+  sans: string[]
+  /** how many of those plies were the user's */
+  userPlies: number
+  /** nothing follows this line */
+  last: boolean
+  /** index of the next line, or null when `last` */
+  nextIndex: number | null
+  nextOpening: string | null
+  /** the next line's first plies, so the hand-off names a move and not a number */
+  nextSans: string[] | null
+  correct: number
+  scored: number
 }
 
 interface Session {
@@ -92,8 +138,10 @@ interface Session {
   hintMove: { from: string; to: string } | null
   hinted: boolean
   answers: number
-  /** lines finished — drives the non-blocking "line complete" toast */
+  /** lines finished — drives the line boundary beat */
   linesDone: number
+  /** set only while phase is 'lineDone' */
+  boundary: Boundary | null
   /** answers that were hints — counted as moves, kept out of accuracy */
   hintsUsed: number
   correct: number
@@ -123,6 +171,7 @@ const EMPTY: Session = {
   hinted: false,
   answers: 0,
   linesDone: 0,
+  boundary: null,
   hintsUsed: 0,
   correct: 0,
   streak: 0,
@@ -151,16 +200,45 @@ const fenAfter = (fen: string, san: string): string => {
   }
 }
 
+const samePosition = (a: string, b: string): boolean =>
+  a.split(' ').slice(0, 4).join(' ') === b.split(' ').slice(0, 4).join(' ')
+
+/**
+ * Position to draw the moment a correct answer is confirmed.
+ *
+ * When the line's next ply is the opponent's reply to exactly the move just
+ * played, play it forward so the board shows a position where it is the
+ * user's turn again. That keeps the board usable while the confirmation is on
+ * screen (AGENTS.md): your next move both dismisses the panel and answers the
+ * next question. The line already fixes the reply, so a branch point is no
+ * reason to stop.
+ *
+ * If the user played a different book move than the line follows, the reply
+ * may not fit the position, so the board stays on the move played.
+ */
+const shownAfterAnswer = (
+  line: Line,
+  ply: number,
+  played: string,
+): { fen: string; lastMove: { from: string; to: string } | null } => {
+  const p = line.plies[ply]
+  const afterPlayed = fenAfter(p.fen, played)
+  const next = line.plies[ply + 1]
+  if (!next || next.userMove || !samePosition(afterPlayed, next.fen)) {
+    return { fen: afterPlayed, lastMove: moveSquares(p.fen, played) }
+  }
+  return { fen: fenAfter(next.fen, next.san), lastMove: moveSquares(next.fen, next.san) }
+}
+
 /* ----------------------------------------------------------------- pacing */
 
-// Base waits in ms at normal speed, for the one beat that is still the app's
-// own: the opponent's reply. Replying after 140ms reads as a person thinking
-// for a beat rather than a page loading.
+// Base waits in ms at normal speed for the opponent's reply. Replying after
+// 140ms reads as a person thinking for a beat rather than a page loading.
 //
-// Nothing here covers a hint or an answer. Both are feedback, and feedback has
-// no timer at all: it stays on screen until the user moves on. A hint that
-// dissolved after 1.4s was the bug — you cannot read a move and its reason in
-// 1.4s, so the one thing a hint exists to deliver arrived already gone.
+// Nothing here covers a hint or a miss. A hint stays on screen until the user
+// moves on: a hint that dissolved after 1.4s was the bug, because you cannot
+// read a move and its reason in 1.4s. A miss lands in 'retry', where the board
+// is live and the only way forward is a move or an explicit skip.
 const BASE_WAIT: Record<Wait, Record<Mode, number>> = {
   // the opponent is thinking for a beat — long enough to read as a reply
   opponent: { guided: 140, blitz: 110 },
@@ -170,8 +248,8 @@ const BASE_WAIT: Record<Wait, Record<Mode, number>> = {
 const SPEED_SCALE: Record<Speed, number> = { snappy: 0.5, normal: 1, study: 2 }
 
 // Reduced motion kills the transition that used to carry the beat, so a wait
-// that only exists to pace animation collapses to a frame. This does not touch
-// feedback: that has no wait to shorten, it waits for a person.
+// that only exists to pace animation collapses to a frame. Hints and misses
+// have no wait to shorten: they wait for a person.
 const REDUCED_WAIT: Record<Wait, number> = {
   opponent: 30,
 }
@@ -200,9 +278,114 @@ const saveSpeed = (speed: Speed) => {
   }
 }
 
-// Speed only scales the opponent's reply. It used to also buy an auto-advance
-// on feedback at 'snappy'; that is gone, because no pace gets to read a
-// correction for you. Feedback always waits for the user.
+/*
+ * The confirmation beat after a correct move.
+ *
+ * This number is NOT the whole answer to "it moves on too fast". A beat that is
+ * silent and automatic feels abrupt no matter how long it is, so the beat is
+ * accompanied by two things that matter more than the duration (see BeatRule and
+ * the beat-skip listeners): a thin rule that visibly fills over the beat, so the
+ * transition can be seen coming, and an instant skip on any key/tap, so a fast
+ * user is never held back. Long enough to read the move, skippable for flow.
+ *
+ * normal went 450 -> 900: the user's actual complaint was that the confirmation
+ * was gone before it registered.
+ */
+const CONTINUE_MS: Record<Speed, number> = { snappy: 250, normal: 900, study: 1800 }
+
+/*
+ * Reduced motion removes the animation, not the beat. The wait no longer exists
+ * to pace a moving rule, it exists to let the written confirmation be read — and
+ * the static "Next" affordance needs at least as long to register as a filling
+ * one. The beat is skippable in every mode, so a longer duration never traps
+ * anyone.
+ */
+const continueMs = (speed: Speed) => CONTINUE_MS[speed]
+
+/*
+ * The line boundary.
+ *
+ * Same contract as the confirmation beat — visible, brief, skippable by any key
+ * or tap — but with one more job: it has to be impossible to miss that a line
+ * ended and a different one is starting. 900ms is long enough to read "Line 1
+ * complete" and the notation strip; the hand-off below it names the next line's
+ * first moves so the information is there even if the beat is skipped.
+ *
+ * It is not a modal: nothing here needs dismissing to continue, and the beat
+ * carries on by itself even if the user does nothing.
+ */
+const LINE_MS: Record<Speed, number> = { snappy: 700, normal: 1300, study: 2200 }
+const lineMs = (speed: Speed) => LINE_MS[speed]
+
+/*
+ * History review.
+ *
+ * Stepping back through the moves already played is a read-only mode: it does
+ * not grade, does not advance, and the beat and blitz clock are disarmed while it
+ * is open (the drill is in 'question' or 'retry' when history can be entered, and
+ * the blitz effect is gated on a `history` that is null). Bigger than the other
+ * beats because it is reading a position, not acknowledgement.
+ */
+interface HistoryView {
+  /** how many plies into the line the board is showing (0 = the start) */
+  at: number
+}
+
+// Keys that must not be swallowed by the beat: Escape exits, Tab moves focus,
+// modifiers are not gestures, and 1-4 grade the card instead of skipping.
+const BEAT_SKIP_EXEMPT = new Set([
+  'Tab',
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'Escape',
+  '1',
+  '2',
+  '3',
+  '4',
+])
+
+const AUTO_KEY = 'opening-lab:autoContinue:v1'
+
+/*
+ * Auto-advance is OFF by default, and that is the fix for "it moves on far too
+ * fast".
+ *
+ * Three rounds of tuning the beat length did not help, because the problem was
+ * never the number: the confirmation carries a 40-word reason, which is ~2.5s of
+ * reading, and any timer short enough to feel like flow is too short to read it.
+ * A timer and a readable explanation are in direct conflict, so the timer loses.
+ *
+ * Now: you play, the reason sits there, and you continue when you have read it.
+ * Anyone who wants the old flow can turn Auto-next on, where a tap still skips
+ * the beat immediately.
+ */
+const loadAutoContinue = (): boolean => {
+  try {
+    return localStorage.getItem(AUTO_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+const saveAutoContinue = (on: boolean) => {
+  try {
+    localStorage.setItem(AUTO_KEY, on ? '1' : '0')
+  } catch {
+    /* private mode — this session still honors the choice */
+  }
+}
+
+/** dev-only timeline of answers and grades, same spirit as __drillTrace */
+const devLog = (entry: Record<string, unknown>) => {
+  const log = ((window as unknown as { __drillLog?: unknown[] }).__drillLog ??= [])
+  log.push({ t: Math.round(performance.now() * 100) / 100, ...entry })
+}
+
+// Speed scales the opponent's reply and the confirmation beat after a correct
+// move. It never shortens a correction: a miss waits in 'retry' at any pace.
 const SPEED_META: Record<Speed, { label: string; hint: string }> = {
   snappy: { label: 'Snappy', hint: 'Half the wait — for lines you already know' },
   normal: { label: 'Normal', hint: 'The default pace' },
@@ -385,7 +568,25 @@ export default function Drill() {
     setSpeedState(next)
     saveSpeed(next)
   }, [])
+
+  // carry on by itself after a correct move — OFF by default; see loadAutoContinue
+  const [autoContinue, setAutoContinueState] = useState<boolean>(loadAutoContinue)
+  const setAutoContinue = useCallback((on: boolean) => {
+    setAutoContinueState(on)
+    saveAutoContinue(on)
+  }, [])
+  // answer() reads it at call time; a ref keeps answer() (and the blitz clock
+  // effect that depends on it) from re-subscribing when the toggle flips
+  const autoRef = useRef(autoContinue)
+  autoRef.current = autoContinue
+
   const reduced = useReducedMotion()
+
+  // Scroll state to hold steady across a phase change (see the layout effect under
+  // "timer-driven phases"). A phase change can replace the value but never shortens
+  // the window, so a fast question -> feedback -> beat sequence cannot leave a
+  // half-applied pin behind.
+  const scrollPin = useRef<{ y: number; until: number } | null>(null)
 
   /**
    * Every phase flip goes through here, so the drill can be measured without
@@ -395,6 +596,14 @@ export default function Drill() {
   const commit = useCallback((next: Session) => {
     const prev = sRef.current
     sRef.current = next
+    if (prev.phase !== next.phase) {
+      const now = performance.now()
+      const until = now + 450
+      const live = scrollPin.current && now <= scrollPin.current.until ? scrollPin.current : null
+      // Keep the y of a pin that is still live: the page may already have drifted a
+      // few px toward the browser's adjustment, and that drift is what we undo.
+      scrollPin.current = { y: live ? live.y : window.scrollY, until: Math.max(live?.until ?? 0, until) }
+    }
     if (prev.phase !== next.phase || prev.ply !== next.ply || prev.index !== next.index) {
       const trace = ((window as unknown as { __drillTrace?: unknown[] }).__drillTrace ??= [])
       trace.push({
@@ -429,11 +638,53 @@ export default function Drill() {
   /* ------------------------------------------------- session transitions */
 
   /**
+   * The hand-off between lines: nothing here advances the board, it only says
+   * what just ended and what is next.
+   */
+  const boundaryFor = useCallback((cur: Session, index: number): Session => {
+    const line = cur.lines[index]
+    if (!line) return { ...cur, phase: 'done', wait: null, pending: null, feedback: null }
+    const last = line.plies[line.plies.length - 1]
+    const nextIndex = index + 1 < cur.lines.length ? index + 1 : null
+    const next = nextIndex === null ? null : cur.lines[nextIndex]
+    const scored = Math.max(0, cur.answers - cur.hintsUsed)
+    return {
+      ...cur,
+      phase: 'lineDone',
+      wait: null,
+      pending: null,
+      feedback: null,
+      hintMove: null,
+      wrongMove: null,
+      lastMove: null,
+      // stay on the position the line finished in: the board must not move
+      boardFen: last ? fenAfter(last.fen, last.san) : cur.boardFen,
+      linesDone: cur.linesDone + 1,
+      boundary: {
+        lineIndex: index,
+        lineNo: index + 1,
+        lineCount: cur.lines.length,
+        openingName: getOpening(line.openingId)?.name ?? '',
+        sans: line.plies.map((p) => p.san),
+        userPlies: line.plies.filter((p) => p.userMove).length,
+        last: nextIndex === null,
+        nextIndex,
+        nextOpening: next ? (getOpening(next.openingId)?.name ?? '') : null,
+        // the first moves of the next line, so the hand-off names a move
+        nextSans: next ? next.plies.slice(0, 3).map((p) => p.san) : null,
+        correct: cur.correct,
+        scored,
+      },
+    }
+  }, [])
+
+  /**
    * Land on a ply. Board, prompt and phase all come from one state update, so
    * the piece and its last-move highlight are never out of sync.
    *
-   * Running past the end of a line does NOT stop to show a "line complete"
-   * screen — the next line is the information, so we just start it.
+   * Running past the end of a line stops at the boundary (see boundaryFor)
+   * instead of silently starting the next line. The loop that used to swallow
+   * the boundary is gone: a line is over one ply at a time and the user is told.
    */
   const enterPly = useCallback(
     (
@@ -442,43 +693,16 @@ export default function Drill() {
       lastMove: { from: string; to: string } | null = null,
       playedFen?: string,
     ): Session => {
-      let cur = base
-      let at = ply
-      let finished = 0
+      const line = base.lines[base.index]
+      if (!line) return { ...base, phase: 'done', wait: null, pending: null, feedback: null }
+      if (ply >= line.plies.length) return boundaryFor(base, base.index)
 
-      for (;;) {
-        const line = cur.lines[cur.index]
-        if (!line) return { ...cur, phase: 'done', wait: null, pending: null, feedback: null }
-        if (at < line.plies.length) break
-        // the line is over: move the counter, keep the board where it is
-        finished += 1
-        const nextIndex = cur.index + 1
-        if (nextIndex >= cur.lines.length) {
-          return {
-            ...cur,
-            phase: 'done',
-            wait: null,
-            pending: null,
-            feedback: null,
-            lastMove: null,
-            wrongMove: null,
-            hintMove: null,
-            linesDone: cur.linesDone + finished,
-          }
-        }
-        cur = { ...cur, index: nextIndex }
-        at = 0
-        lastMove = null
-        playedFen = undefined
-      }
-
-      const line = cur.lines[cur.index]
-      const p = line.plies[at]
+      const p = line.plies[ply]
       const card = cardFor(line.openingId, p)
       const common: Session = {
-        ...cur,
-        ply: at,
-        linesDone: cur.linesDone + finished,
+        ...base,
+        ply,
+        boundary: null,
         pending: null,
         feedback: null,
         lastMove,
@@ -495,12 +719,12 @@ export default function Drill() {
           phase: 'question',
           wait: null,
           qStart: Date.now(),
-          budget: cur.mode === 'blitz' ? budgetFor(card) : 0,
+          budget: base.mode === 'blitz' ? budgetFor(card) : 0,
         }
       }
       return { ...common, phase: 'opponent', wait: 'opponent', budget: 0 }
     },
-    [cardFor],
+    [boundaryFor, cardFor],
   )
 
   const startSession = useCallback(
@@ -543,35 +767,55 @@ export default function Drill() {
 
   /*
    * THE INTERACTION CONTRACT. One rule underneath all of it: only a committed
-   * move is an answer, and only an explicit Next is a departure. Nothing that
-   * merely touches the board can grade you or move the session on.
+   * move is an answer. Selecting a piece, showing dots, cancelling a drag or
+   * tapping an empty square never grades and never moves the session on.
    *
    * question phase
-   *   · tap a piece            → selects it, shows legal dots. No grade, no
-   *                              feedback, no advance.
-   *   · tap/drag onto a legal  → COMMITS: grade it, show feedback, play it.
+   *   · tap/drag onto a legal  → COMMITS the answer and grades it once.
    *     destination
-   *   · tap an illegal square, → cancels. No grade, no feedback, no advance.
-   *     deselect, drag back home
-   *   · tap an empty square    → nothing at all. It must not grade and must not
-   *     with nothing selected     advance (this was the bug: a stray tap used
-   *                              to carry the rep forward).
+   *   · right                  → 'feedback' (ok). The move is already on the
+   *                              board. With auto-continue on (the default) the
+   *                              confirmation beat (CONTINUE_MS) draws a thin rule
+   *                              that fills for the beat, then the line carries on
+   *                              by itself. Any key or tap skips the rest of it.
+   *   · wrong                  → 'retry' (any real move). The
+   *                              board stays on the pre-move position, the book
+   *                              move is shown in green, and the board is LIVE:
+   *                              play again from here.
+   *   · out of time (blitz)    → 'feedback' (wrong) on the pre-move position. A
+   *                              move there is a retry; Next / Space / Enter
+   *                              skips.
    *
-   * feedback phase (right or wrong already on screen)
-   *   · the board stays fully interactive — select, see dots, drag pieces
-   *     around — but NONE of that grades and NONE of that advances.
-   *   · the only ways out are the Next button, Space/Enter, or an explicit tap
-   *     on that Next affordance. A board tap is not one of them.
-   *   · one grade per answered position: onBoardMove() is a no-op here and the
-   *     pending grade is keyed by a per-answer id, so a second path to
-   *     recordGrade() finds the id already spent (see recordOnce).
+   * retry phase (a miss is on screen, the board is live)
+   *   · the position already took its lapse: ONE pending grade (Again) was
+   *     created on the first miss and every retry reuses it, so retrying can
+   *     never stack lapses or grade the position twice.
+   *   · right on the retry     → 'feedback' (ok, recovered). Same pending, same
+   *                              id; the confirmation beat carries it on.
+   *   · wrong again            → stays in 'retry', misses + 1, same pending.
+   *   · Show me (H)            → 'feedback' (hinted), same pending.
+   *   · Skip ahead (Space)     → records the lapse and moves on.
+   *   · the blitz clock never runs here.
+   *
+   * feedback phase — the panel stays until a piece moves or Next is pressed:
+   *   · a hint (from 'question' or from 'retry')
+   *   · a blitz timeout
+   *   · a correct or recovered answer
+   *   After a correct answer or a hint the board already shows the opponent's
+   *   reply (shownAfterAnswer), so it is the user's turn. Moving a piece
+   *   records the grade, leaves the panel, and answers the next question with
+   *   that same move. Next, Space/Enter or a grade (1-4) also leave.
+   *
+   *   A correct answer with auto-continue on is the one timed state: a thin rule
+   *   fills for the beat (CONTINUE_MS, 900ms at normal), so the transition can be
+   *   seen rather than suffered. It is instantly skippable — Space/Enter/N, any
+   *   other key, or any tap that is not a control — and recordOnce makes that
+   *   race harmless. Nothing is ever required to escape, and nothing pressed
+   *   during the beat is swallowed.
    *
    * opponent phase
    *   · moves are disabled while the other side replies, but nothing is greyed
-   *     out or covered: the position just isn't draggable for ~140ms.
-   *
-   * blitz mode keeps its clock, and the same rule holds on it: the timer can
-   * run out (that IS an answer — 'Out of time'), but a stray tap is not one.
+   *     out or covered: the position is not draggable for ~140ms.
    */
 
   const finish = useCallback(() => {
@@ -592,10 +836,15 @@ export default function Drill() {
     (cur: Session): Session => {
       const line = cur.lines[cur.index]
       const p = line?.plies[cur.ply]
-      let next = enterPly(cur, cur.ply + 1, p ? moveSquares(p.fen, p.san) : null)
-      if (cur.feedback?.ok && next.phase === 'opponent') {
+      const next = enterPly(cur, cur.ply + 1, p ? moveSquares(p.fen, p.san) : null)
+      // The opponent's reply is folded into the same beat as the confirmation,
+      // but never across a line boundary: a hand-off stays a hand-off.
+      if (next.phase === 'opponent') {
         const op = next.lines[next.index]?.plies[next.ply]
-        if (op) next = enterPly(next, next.ply + 1, moveSquares(op.fen, op.san))
+        const shownReply = !!op && samePosition(cur.boardFen, fenAfter(op.fen, op.san))
+        if (op && (shownReply || cur.feedback?.ok || cur.feedback?.recovered)) {
+          return enterPly(next, next.ply + 1, moveSquares(op.fen, op.san))
+        }
       }
       return next
     },
@@ -617,30 +866,125 @@ export default function Drill() {
     (pending: Pending, grade: Grade = pending.grade) => {
       if (gradedIds.current.has(pending.id)) return
       gradedIds.current.add(pending.id)
+      devLog({ event: 'grade', key: pending.card.key, grade })
       recordGrade(pending.card, grade, pending.ms)
     },
     [recordGrade],
   )
 
   /**
-   * Leave the feedback state — the ONLY departure from it.
+   * The hand-off lands. Dropping the boundary means the next line opens on its
+   * own first move, with the usual opponent beat.
+   */
+  const advanceLine = useCallback(() => {
+    const cur = sRef.current
+    if (cur.phase !== 'lineDone' || !cur.boundary) return
+    if (cur.boundary.last || cur.boundary.nextIndex === null) {
+      commit({ ...cur, phase: 'done', wait: null, boundary: null })
+      void flushRef.current()
+      return
+    }
+    const next: Session = {
+      ...cur,
+      index: cur.boundary.nextIndex,
+      ply: 0,
+      boundary: null,
+      phase: 'opponent',
+    }
+    commit(enterPly(next, 0))
+  }, [commit, enterPly])
+
+  /**
+   * Leave 'feedback', 'retry' or the line boundary — the single departure.
    *
-   * There is no auto-advance timer for feedback (see the contract above): the
-   * Next button, Space/Enter and a tap on that button all land here. A board tap
-   * does not, which is the point.
+   * The Next / Skip ahead button, Space/Enter, the confirmation beat after a
+   * correct move, and the boundary beat all land here. A board tap does not. The
+   * pending grade goes through recordOnce, so two of those racing each other
+   * grade once.
    */
   const advance = useCallback(() => {
     const cur = sRef.current
-    if (cur.phase !== 'feedback') return
+    if (cur.phase === 'lineDone') {
+      advanceLine()
+      return
+    }
+    if (cur.phase !== 'feedback' && cur.phase !== 'retry') return
     if (cur.pending) recordOnce(cur.pending)
     commit(depart(cur))
-  }, [commit, depart, recordOnce])
+  }, [advanceLine, commit, depart, recordOnce])
+
+  /* ---------------------------------------------------------- history */
+
+  /*
+   * Reviewing moves already played, read-only.
+   *
+   * Entering is only possible while the drill is waiting for the user
+   * ('question' or 'retry'), which is exactly when there is no beat running and
+   * no opponent reply pending — so there is no timer to pause. The blitz clock
+   * is gated on `history === null` and re-mounts with the same `qStart` on return,
+   * so the remaining time is preserved rather than restarted.
+   */
+  const [history, setHistory] = useState<HistoryView | null>(null)
+  // when the blitz clock was paused by entering history (0 = not paused)
+  const pausedAt = useRef(0)
+
+  /** Hand the paused time back to the question's clock, so nothing was lost. */
+  const resumeClock = useCallback(() => {
+    if (!pausedAt.current) return
+    const delta = Date.now() - pausedAt.current
+    pausedAt.current = 0
+    const cur = sRef.current
+    if (cur.phase !== 'question' || cur.mode !== 'blitz') return
+    commit({ ...cur, qStart: cur.qStart + delta })
+  }, [commit])
+
+  const openHistory = useCallback((at?: number) => {
+    const cur = sRef.current
+    if (cur.phase !== 'question' && cur.phase !== 'retry') return
+    const line = cur.lines[cur.index]
+    if (!line) return
+    // Only genuinely past positions. The position on the board is already the
+    // one after the last ply played, so "reviewing" that ply would be a no-op
+    // with a caption claiming otherwise.
+    const last = cur.ply - 2
+    if (last < 0) return
+    const clamped = Math.max(0, Math.min(last, at ?? last))
+    if (cur.mode === 'blitz' && cur.phase === 'question') pausedAt.current = Date.now()
+    devLog({ event: 'history-open', at: clamped, of: last })
+    setHistory({ at: clamped })
+  }, [])
+
+  const stepHistory = useCallback(
+    (dir: -1 | 1) => {
+      const h = history
+      if (!h) return
+      // the position on the board is the one after the last ply played, so the
+      // last reviewable ply is ply - 2. One step past it is "back to now".
+      const last = sRef.current.ply - 2
+      const at = h.at + dir
+      if (at > last) {
+        devLog({ event: 'history-close', at: h.at })
+        setHistory(null)
+        resumeClock()
+        return
+      }
+      setHistory({ at: Math.max(0, Math.min(last, at)) })
+    },
+    [history, resumeClock],
+  )
+
+  const closeHistory = useCallback(() => {
+    if (!history) return
+    devLog({ event: 'history-close', at: history.at })
+    setHistory(null)
+    resumeClock()
+  }, [history, resumeClock])
 
   /** Explicit grade (grade buttons / 1-4 keys) — records, then moves on. */
   const commitGrade = useCallback(
     (grade: Grade) => {
       const cur = sRef.current
-      if (cur.phase !== 'feedback' || !cur.pending) return
+      if ((cur.phase !== 'feedback' && cur.phase !== 'retry') || !cur.pending) return
       recordOnce(cur.pending, grade)
       commit(depart(cur))
     },
@@ -676,62 +1020,194 @@ export default function Drill() {
 
       // blip and piece land in the same frame: one perceived event, no echo
       blip(correct ? 'good' : 'bad')
+      devLog({ event: 'answer', ok: correct, retried: false })
 
+      const counts = {
+        answers: cur.answers + 1,
+        correct: cur.correct + (correct ? 1 : 0),
+        streak: correct ? cur.streak + 1 : 0,
+        best: Math.max(cur.best, correct ? cur.streak + 1 : cur.streak),
+        wait: null,
+      }
+
+      if (correct) {
+        const shown = shownAfterAnswer(line, cur.ply, played ?? p.san)
+        // The move lands on the board in the same frame as the input, so the
+        // piece never sits still waiting for the app to catch up. With
+        // auto-continue on, the beat effect below carries it on.
+        commit({
+          ...cur,
+          ...counts,
+          phase: 'feedback',
+          pending: { card, ms, grade, id: (answerSeq.current += 1) },
+          feedback: {
+            ok: true,
+            timedOut: false,
+            hinted: false,
+            played,
+            expected: p.san,
+            grade,
+            interval,
+            recovered: false,
+            misses: 0,
+          },
+          // Show the position after the opponent's reply where the line
+          // knows it, so it is the user's turn and the next move is a move
+          // away. See shownAfterAnswer.
+          boardFen: shown.fen,
+          wrongMove: null,
+          hintMove: null,
+          lastMove: shown.lastMove,
+        })
+        return
+      }
+
+      if (played !== null) {
+        // A miss with the board left live. The pre-move position stays drawn,
+        // with your move in red and the book's in green, so trying again is a
+        // move away. This pending is the position's ONE grade: a lapse, created
+        // here and reused untouched by every retry.
+        const lapse: Grade = 1
+        commit({
+          ...cur,
+          ...counts,
+          phase: 'retry',
+          pending: { card, ms, grade: lapse, id: (answerSeq.current += 1) },
+          feedback: {
+            ok: false,
+            timedOut: false,
+            hinted: false,
+            played,
+            expected: p.san,
+            grade: lapse,
+            interval: applyReview(card, lapse).intervalDays,
+            recovered: false,
+            misses: 1,
+          },
+          boardFen: p.fen,
+          wrongMove: playedMove,
+          hintMove: bookMove,
+          lastMove: null,
+        })
+        return
+      }
+
+      // A blitz timeout: the correction panel waits for a move (handled as a
+      // retry, see onBoardMove) or Next / Space / Enter. The red and green squares show what you
+      // tried and what the book plays, on the pre-move position.
       commit({
         ...cur,
+        ...counts,
         phase: 'feedback',
         pending: { card, ms, grade, id: (answerSeq.current += 1) },
         feedback: {
-          ok: correct,
+          ok: false,
           timedOut: played === null,
           hinted: false,
           played,
           expected: p.san,
           grade,
           interval,
+          recovered: false,
+          misses: 1,
         },
-        // A right answer lands on the board in the same frame as the keypress,
-        // so your piece never sits still waiting for the app to catch up. A
-        // miss stays on the pre-move position: the red and green squares show
-        // what you tried and what the book plays, with no snap-back later.
-        boardFen: correct ? fenAfter(p.fen, played ?? p.san) : p.fen,
-        wrongMove: correct ? null : playedMove,
-        hintMove: correct ? null : bookMove,
-        lastMove: correct ? playedMove : null,
-        answers: cur.answers + 1,
-        correct: cur.correct + (correct ? 1 : 0),
-        streak: correct ? cur.streak + 1 : 0,
-        best: Math.max(cur.best, correct ? cur.streak + 1 : cur.streak),
-        // No wait on an answer: the feedback stays on screen until the user
-        // has read it and presses Next (or Space/Enter). Nothing on the board
-        // shortens this — a board tap is not an answer.
-        wait: null,
+        boardFen: p.fen,
+        wrongMove: playedMove,
+        hintMove: bookMove,
+        lastMove: null,
       })
     },
     [blip, cardFor, commit],
   )
 
   /**
-   * A move committed on the board — the only thing that can answer a rep.
+   * Another try at a position you already missed ('retry' only).
    *
-   * Question phase: this is the answer, so it grades and shows feedback.
+   * Nothing is graded here. The position took its lapse on the first miss and
+   * that pending is carried along unchanged — same id, same Again — so neither
+   * a recovery nor a run of further misses can grade it a second time. The
+   * session counters are left alone for the same reason: the rep was counted
+   * once, as a miss.
+   */
+  const retry = useCallback(
+    (played: string) => {
+      const cur = sRef.current
+      if (cur.phase !== 'retry' || !cur.feedback) return
+      const line = cur.lines[cur.index]
+      const p = line?.plies[cur.ply]
+      if (!line || !p) return
+
+      const matched = p.book.find((b) => sanMatches(b, played))
+      const playedMove = moveSquares(p.fen, played)
+      blip(matched ? 'good' : 'bad')
+      devLog({ event: 'answer', ok: !!matched, retried: true })
+
+      if (matched) {
+        const shown = shownAfterAnswer(line, cur.ply, played)
+        commit({
+          ...cur,
+          phase: 'feedback',
+          feedback: { ...cur.feedback, ok: true, recovered: true, played },
+          boardFen: shown.fen,
+          lastMove: shown.lastMove,
+          wrongMove: null,
+          hintMove: null,
+          wait: null,
+        })
+        return
+      }
+
+      commit({
+        ...cur,
+        feedback: { ...cur.feedback, misses: cur.feedback.misses + 1, played },
+        boardFen: p.fen,
+        wrongMove: playedMove,
+        hintMove: moveSquares(p.fen, p.san),
+        lastMove: null,
+      })
+    },
+    [blip, commit],
+  )
+
+  /**
+   * A move committed on the board — the only thing that can advance a rep.
    *
-   * Feedback phase: NOTHING. The position has already been answered, so a move
-   * there would be a second grade for the same position and a departure nobody
-   * asked for. The board is still enabled (you can select, see dots, drag a
-   * piece around to read the position), the move just snaps back because the
-   * drawn fen never changes. Leaving feedback takes Next or Space/Enter.
+   * 'question': the answer.
+   * 'retry': another try at the missed position.
+   * 'feedback' / 'lineDone': this is the acknowledgement. The position was
+   * already graded, so the move does NOT grade again — it simply leaves the
+   * confirmation and carries on. That is what makes the rep feel fluid: a
+   * correct answer never requires finding the Next button, because moving any
+   * piece is itself a way of saying "read it, go on".
    *
    * Selecting a piece, or cancelling a drag, never reaches here at all — the
    * board only reports a move once a piece has actually landed on a legal
-   * destination.
+   * destination. That is why the confirmation can safely stay on screen until
+   * a piece moves: nothing else can dismiss it.
    */
   const onBoardMove = useCallback(
     ({ san }: { san: string }) => {
-      if (sRef.current.phase !== 'question') return
-      answer(san)
+      const cur = sRef.current
+      if (cur.phase === 'question') return answer(san)
+      if (cur.phase === 'retry') return retry(san)
+      if (cur.phase === 'lineDone') return advance()
+      if (cur.phase !== 'feedback') return
+      // A timeout leaves the pre-move position up: a move there is another
+      // try, exactly as after a miss.
+      if (!cur.feedback?.ok && !cur.feedback?.recovered && !cur.feedback?.hinted) {
+        if (!samePosition(cur.boardFen, cur.lines[cur.index]?.plies[cur.ply]?.fen ?? '')) return advance()
+        if (cur.feedback) commit({ ...cur, phase: 'retry', feedback: { ...cur.feedback, timedOut: false } })
+        return retry(san)
+      }
+      // Otherwise the move acknowledges the panel (recording its grade once),
+      // and when it was played on the position the next question asks about,
+      // it is that question's answer — so the piece stays where it landed.
+      const from = cur.boardFen
+      advance()
+      const next = sRef.current
+      if (next.phase === 'question' && samePosition(next.boardFen, from)) answer(san)
     },
-    [answer],
+    [answer, retry, advance, commit],
   )
 
   /**
@@ -745,25 +1221,53 @@ export default function Drill() {
    *
    * Asking is studying, not failing: the card is still scheduled (good in
    * guided, hard in blitz) and the streak is left alone.
+   *
+   * From 'retry' it is the escape hatch, and the miss stands: the existing
+   * lapse pending is kept (no second pending for the position), and the rep is
+   * not re-counted as a hint, so it stays in accuracy as the miss it was.
    */
   const hint = useCallback(() => {
     const cur = sRef.current
-    if (cur.phase !== 'question') return
+    if (cur.phase !== 'question' && cur.phase !== 'retry') return
     const line = cur.lines[cur.index]
     const p = line?.plies[cur.ply]
     if (!line || !p) return
+
+    const reveal = moveSquares(p.fen, p.san)
+    const played = shownAfterAnswer(line, cur.ply, p.san)
+    blip('soft')
+
+    const shown = {
+      phase: 'feedback' as const,
+      hinted: true,
+      hintMove: reveal,
+      wrongMove: null,
+      // play it out, with the reply where the line knows it, so the next
+      // move is the user's and playing it carries straight on
+      lastMove: played.lastMove,
+      boardFen: played.fen,
+      // no wait: a hint is reading material and it stays until it has been read
+      wait: null,
+    }
+
+    if (cur.phase === 'retry') {
+      if (!cur.feedback || !cur.pending) return
+      commit({
+        ...cur,
+        ...shown,
+        feedback: { ...cur.feedback, ok: false, hinted: true, recovered: false },
+      })
+      return
+    }
 
     const card = cardFor(line.openingId, p)
     const ms = Math.max(0, Date.now() - cur.qStart)
     const grade: Grade = cur.mode === 'blitz' ? 2 : 3
     const interval = applyReview(card, grade).intervalDays
-    const reveal = moveSquares(p.fen, p.san)
-    blip('soft')
 
     commit({
       ...cur,
-      phase: 'feedback',
-      hinted: true,
+      ...shown,
       pending: { card, ms, grade, id: (answerSeq.current += 1) },
       feedback: {
         ok: false,
@@ -773,39 +1277,81 @@ export default function Drill() {
         expected: p.san,
         grade,
         interval,
+        recovered: false,
+        misses: 0,
       },
-      hintMove: reveal,
-      wrongMove: null,
-      // the revealed move is also "the last move", so the piece and its
-      // highlight are already home when the note appears
-      lastMove: reveal,
-      // play it out so the position on the board is the one the note explains
-      boardFen: fenAfter(p.fen, p.san),
       answers: cur.answers + 1,
       hintsUsed: cur.hintsUsed + 1,
-      // no wait: a hint is reading material and it stays until it has been read
-      wait: null,
     })
   }, [blip, cardFor, commit])
 
   const skipLine = useCallback(() => {
     const cur = sRef.current
     if (cur.phase === 'setup' || cur.phase === 'done' || cur.phase === 'empty') return
-    // skipping a line is not answering it, so nothing gets graded here
+    // a boundary that is already showing is its own hand-off: stepping past it
+    // is the same as letting the beat finish
+    if (cur.phase === 'lineDone') {
+      advanceLine()
+      return
+    }
+    // Skipping a line is not answering it, so an unanswered position is not
+    // graded. A position that WAS answered (a miss waiting in 'retry', or any
+    // feedback) keeps its grade, so bailing out of a retry cannot erase a lapse.
+    if ((cur.phase === 'retry' || cur.phase === 'feedback') && cur.pending) recordOnce(cur.pending)
     const nextIndex = cur.index + 1
     if (nextIndex >= cur.lines.length) {
       finish()
       return
     }
-    commit(enterPly({ ...cur, index: nextIndex, ply: 0, linesDone: cur.linesDone + 1 }, 0))
-  }, [commit, enterPly, finish])
+    commit(enterPly({ ...cur, index: nextIndex, ply: 0, linesDone: cur.linesDone + 1, boundary: null }, 0))
+  }, [advanceLine, commit, enterPly, finish, recordOnce])
+
+  /* ------------------------------------------------------ scroll anchor */
+
+  // The prompt panel changes height between phases (a hint carries MoveTheory, the
+  // question does not). On a short viewport that is enough for the browser to adjust
+  // the scroll when the clicked button unmounts, which slides the board up under the
+  // user's finger. The board's document position never changes, so pin the scroll
+  // briefly after a phase change and let ordinary scrolling work everywhere else.
+  useLayoutEffect(() => {
+    const pin = scrollPin.current
+    if (!pin) return
+    if (performance.now() > pin.until) {
+      scrollPin.current = null
+      return
+    }
+
+    // The browser's "reveal the focused element" scroll is a separate task that lands
+    // after the phase swap (measured ~97ms), so a one-shot correction here misses it.
+    // Keep correcting until the deadline instead, and only bail out when the page has
+    // moved somewhere the user clearly meant to be. This effect never disarms a live
+    // pin: commit() only ever extends the deadline, and each frame re-reads it.
+    let raf = 0
+    const settle = () => {
+      const cur = scrollPin.current
+      if (!cur) return
+      if (performance.now() > cur.until) {
+        scrollPin.current = null
+        return
+      }
+      if (Math.abs(window.scrollY - cur.y) > 40) {
+        // A real scroll: let it win, and drop the pin so a later run cannot undo it.
+        scrollPin.current = null
+        return
+      }
+      if (window.scrollY !== cur.y || window.scrollX !== 0) window.scrollTo(0, cur.y)
+      raf = requestAnimationFrame(settle)
+    }
+    settle()
+    return () => cancelAnimationFrame(raf)
+  }, [s.phase, s.ply, s.index])
 
   /* ------------------------------------------------- timer-driven phases */
 
   // The opponent replies. The move and its highlight land together in one
   // commit, so the board never shows "something is about to happen" first.
-  // This is the ONLY timer in the drill. Feedback (right, wrong or hinted) has
-  // no wait at all, so there is nothing else to schedule.
+  // The only other timer is the confirmation beat after a correct move (see
+  // below). A miss and a hint have no wait at all.
   useEffect(() => {
     if (s.phase !== 'opponent') return
     const t = window.setTimeout(
@@ -822,26 +1368,37 @@ export default function Drill() {
     return () => window.clearTimeout(t)
   }, [s.phase, s.ply, s.index, s.mode, speed, reduced, commit, enterPly])
 
-  // Line complete used to be its own 950ms phase with no information in it.
-  // Now finishing a line is just a toast over the next line's first question.
-  const [toast, setToast] = useState<{ n: number; last: boolean } | null>(null)
-  const shownLines = useRef(s.linesDone)
+  /* ------------------------------------------------ the line boundary */
+
+  // The boundary is a beat, not a step: it carries itself on after LINE_MS and
+  // is skipped by the same listeners as the confirmation beat. Nothing here
+  // waits for a person, so a fast user is never held up.
+  const boundaryLive = s.phase === 'lineDone' && !!s.boundary
+
   useEffect(() => {
-    if (s.linesDone <= shownLines.current) return
-    shownLines.current = s.linesDone
-    setToast({ n: s.linesDone, last: s.phase === 'done' })
-    const t = window.setTimeout(() => setToast(null), reduced ? 900 : 1600)
+    if (!boundaryLive) return
+    const startedAt = performance.now()
+    const t = window.setTimeout(
+      () => {
+        const cur = sRef.current
+        if (cur.phase !== 'lineDone') return
+        devLog({ event: 'boundary-end', by: 'timer', at: Math.round(performance.now() - startedAt) })
+        keyActions.current.advance()
+      },
+      reduced ? Math.round(lineMs(speed) * 0.7) : lineMs(speed),
+    )
     return () => window.clearTimeout(t)
-  }, [s.linesDone, s.phase, reduced])
-  useEffect(() => {
-    shownLines.current = 0
-  }, [s.startedAt])
+  }, [boundaryLive, s.index, speed, reduced])
 
   /* ------------------------------------------------------- blitz clock */
 
   const [remain, setRemain] = useState(0)
   useEffect(() => {
     if (s.phase !== 'question' || s.mode !== 'blitz' || s.budget <= 0) return
+    // Reviewing history pauses the clock instead of letting it run out under a
+    // read-only board. `qStart` is untouched, so returning resumes the same
+    // budget where it was rather than restarting it.
+    if (history) return
     let raf = 0
     const qStart = s.qStart
     const budget = s.budget
@@ -857,15 +1414,169 @@ export default function Drill() {
     raf = requestAnimationFrame(loop)
     setRemain(budget)
     return () => cancelAnimationFrame(raf)
-  }, [s.phase, s.qStart, s.budget, s.mode, answer])
+  }, [s.phase, s.qStart, s.budget, s.mode, answer, history])
 
   /* -------------------------------------------------------- keyboard */
 
-  const keyActions = useRef({ hint, advance, commitGrade, skipLine, setSpeed })
-  keyActions.current = { hint, advance, commitGrade, skipLine, setSpeed }
+  const keyActions = useRef({ hint, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine })
+  keyActions.current = { hint, advance, commitGrade, skipLine, setSpeed, flush, openHistory, stepHistory, closeHistory, advanceLine }
+
+  // read by the key listener and the beat's skip listener without re-binding
+  const historyRef = useRef<HistoryView | null>(null)
+  historyRef.current = history
+
+  /* ------------------------------------------------ confirmation beat */
+
+  // A correct (or recovered) answer with auto-continue on carries itself on
+  // after a beat: long enough to see the tick, read the move and read the first
+  // line of the reason; never long enough to matter, because every keypress and
+  // every tap ends it on the spot (below). A miss ('retry') and a hint are never
+  // on this timer. advance() is read through the key-action ref so a re-render
+  // cannot reschedule the beat and recordOnce keeps a skipped beat to one grade.
+  const okNow = s.phase === 'feedback' && !!s.feedback?.ok
+  const recoveredNow = s.phase === 'feedback' && !!s.feedback?.recovered
+  const beatLive = autoContinue && (okNow || recoveredNow)
+  // What the progress rule draws, or null when there is no beat to show.
+  const beatMs = beatLive ? continueMs(speed) : null
+
+  // The beat's filling rule is driven straight from a rAF loop: a 60fps setState
+  // would re-render the whole board sixty times for one confirmation.
+  const beatFill = useRef<HTMLDivElement | null>(null)
+  // A press AND HOLD on the reason freezes the beat. A tap is a promise to leave
+  // now; a hold is a request to stay, and it is the only way a 4-line reason can
+  // be read inside a beat that also has to be skippable in one gesture.
+  const beatHold = useRef(false)
+
+  useEffect(() => {
+    if (beatMs === null) return
+    beatHold.current = false
+    const startedAt = performance.now()
+    let elapsed = 0
+    let last = startedAt
+    let first = true
+    let raf = 0
+    let ended = false
+    // dev-only timeline, next to the answer/grade entries: the beat's real length
+    // (timer) and how early a skip cut it short (skip) are both measurable
+    // without a MutationObserver in the way.
+    const end = (by: 'timer' | 'skip') => {
+      if (ended) return
+      ended = true
+      const at = Math.round(performance.now() - startedAt)
+      devLog({ event: 'beat-end', by, at, budget: beatMs })
+      const log = (window as unknown as { __drillBeat?: unknown[] }).__drillBeat ??= []
+      log.push({ at, by, budget: beatMs, speed, reduced })
+    }
+    devLog({ event: 'beat-start', budget: beatMs, speed, reduced })
+    const tick = (now: number) => {
+      // seed from the effect, not from the first frame: otherwise the ~16ms before
+      // the first paint is silently added to every beat.
+      if (first) {
+        first = false
+        elapsed = now - startedAt
+      } else if (!beatHold.current) {
+        elapsed += now - last
+      }
+      last = now
+      const frac = Math.min(1, elapsed / beatMs)
+      const el = beatFill.current
+      if (el) el.style.width = `${(frac * 100).toFixed(2)}%`
+      if (frac >= 1) {
+        const cur = sRef.current
+        if (cur.phase === 'feedback' && (cur.feedback?.ok || cur.feedback?.recovered)) {
+          end('timer')
+          keyActions.current.advance()
+        }
+        return
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      // leaving before the budget: a key, a tap or a grade cut the beat short
+      end('skip')
+      beatHold.current = false
+      cancelAnimationFrame(raf)
+    }
+  }, [beatMs, s.phase, s.ply, s.index, speed, reduced])
+
+  /*
+   * Skip the rest of the beat on any tap; hold to read.
+   *
+   * A tap, not a press: the old board tap-to-advance was removed because a press
+   * is also how a scroll begins, and a correction dissolving under a scrolling
+   * thumb was the bug. So the beat ends on pointerUP within a few pixels of the
+   * pointerDOWN — a scroll or a drag is never mistaken for "carry on".
+   *
+   * Almost nothing is exempt: the board (inert during feedback) and the paper
+   * around the panel both skip. Only controls that already do something are
+   * exempt, so nothing double-fires.
+   *
+   * The one thing a tap cannot express is "I am still reading". A press held on
+   * the reason (`data-beat-hold`) for longer than HOLD_MS pauses the beat for as
+   * long as it is held, so a four-line theory block can be read without turning
+   * the beat into a reading timer. Letting go carries on — one gesture, two
+   * meanings: hold to stay, release to go.
+   */
+  useEffect(() => {
+    if (!beatLive && !boundaryLive) return
+    const TAP_SLOP = 10
+    const HOLD_MS = 220
+    let down: { id: number; x: number; y: number } | null = null
+    let holdTimer = 0
+    const at = (target: EventTarget | null) => target as HTMLElement | null
+    // A board square is a button element, but the board is inert during feedback
+    // (canPlay is false), so a tap on it is a tap on paper: it skips.
+    const onBoard = (target: EventTarget | null) => !!at(target)?.closest?.('.board-surface')
+    const control = (target: EventTarget | null) =>
+      !onBoard(target) &&
+      !!at(target)?.closest?.(
+        'button, a, select, input, textarea, [role="menu"], [contenteditable="true"]',
+      )
+    const reading = (target: EventTarget | null) => !!at(target)?.closest?.('[data-beat-hold]')
+    const clearHold = () => {
+      window.clearTimeout(holdTimer)
+      holdTimer = 0
+      beatHold.current = false
+    }
+    const onDown = (e: PointerEvent) => {
+      clearHold()
+      if (e.button !== 0 || control(e.target)) return
+      down = { id: e.pointerId, x: e.clientX, y: e.clientY }
+      if (reading(e.target)) {
+        holdTimer = window.setTimeout(() => {
+          beatHold.current = true
+        }, HOLD_MS)
+      }
+    }
+    const onUp = (e: PointerEvent) => {
+      const start = down
+      down = null
+      clearHold()
+      if (!start || start.id !== e.pointerId || control(e.target)) return
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > TAP_SLOP) return
+      // a tap skips, on the reason or anywhere else; only a real hold pauses
+      keyActions.current.advance()
+    }
+    const onCancel = () => {
+      down = null
+      clearHold()
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('pointercancel', onCancel, true)
+    return () => {
+      down = null
+      clearHold()
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('pointerup', onUp, true)
+      window.removeEventListener('pointercancel', onCancel, true)
+    }
+  }, [beatLive, boundaryLive, s.phase, s.ply, s.index])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // history is read-only: a modifier chord still belongs to the browser/OS
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -879,35 +1590,88 @@ export default function Drill() {
       const cur = sRef.current
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
+      // Reviewing history is read-only: the only keys that mean anything are the
+      // ones that move through history or leave it.
+      if (historyRef.current) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          keyActions.current.stepHistory(-1)
+          return
+        }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          e.preventDefault()
+          keyActions.current.stepHistory(1)
+          return
+        }
+        if (e.key === 'Escape' || e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault()
+          keyActions.current.closeHistory()
+          return
+        }
+        // nothing else may grade, hint, grade or advance while reviewing
+        if (['h', 'H', 'n', 'N', '1', '2', '3', '4'].includes(e.key)) e.preventDefault()
+        return
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault()
+        // Leaving from a state that already holds a grade records it first. The
+        // beat is longer than it used to be, so Esc landing inside it must not be
+        // the difference between a correct answer counting and evaporating.
+        if ((cur.phase === 'feedback' || cur.phase === 'retry') && cur.pending) {
+          keyActions.current.advance()
+          void keyActions.current.flush()
+        }
         navigate(cur.openingId ? `/opening/${cur.openingId}` : '/library')
         return
       }
-      if (cur.phase === 'question') {
-        if (e.key === 'h' || e.key === 'H') {
+      // The line boundary: any key lands the hand-off, exactly like the beat.
+      if (cur.phase === 'lineDone') {
+        if (!BEAT_SKIP_EXEMPT.has(e.key)) {
           e.preventDefault()
-          keyActions.current.hint()
+          keyActions.current.advance()
         }
         return
       }
-      if (cur.phase === 'feedback') {
-        // Space/Enter are the way out of feedback. Nothing is on a timer, so
-        // this is the normal path, not an accelerator.
-        if (e.key === ' ' || e.key === 'Enter') {
+      if (cur.phase === 'question' || cur.phase === 'retry') {
+        // stepping back through the moves already played in this line
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault()
+          keyActions.current.openHistory()
+          return
+        }
+        if (e.key === 'h' || e.key === 'H') {
+          e.preventDefault()
+          keyActions.current.hint()
+          return
+        }
+        // in 'retry' Space/Enter is "skip ahead": records the lapse, moves on
+        if (cur.phase === 'retry' && (e.key === ' ' || e.key === 'Enter')) {
           e.preventDefault()
           keyActions.current.advance()
           return
         }
-        // a hint is already graded; no number-key override behind the user's back
-        if (['1', '2', '3', '4'].includes(e.key) && !cur.feedback?.hinted) {
+      }
+      if (cur.phase === 'feedback') {
+        const beating = autoRef.current && !!cur.feedback?.ok
+        if (['1', '2', '3', '4'].includes(e.key) && !cur.feedback?.hinted && !cur.feedback?.recovered) {
+          // Grading is an answer, not a skip: a hint is already graded, and a
+          // recovery is a lapse that stays a lapse.
           e.preventDefault()
           keyActions.current.commitGrade(Number(e.key) as Grade)
+          return
+        }
+        // Space/Enter continue, and during the beat ANY other key does too —
+        // including N, which must never be swallowed here. Nothing a user can
+        // press is ever required to escape, and nothing they press is ignored.
+        if (e.key === ' ' || e.key === 'Enter' || (beating && !BEAT_SKIP_EXEMPT.has(e.key))) {
+          e.preventDefault()
+          keyActions.current.advance()
+          return
         }
         return
       }
-      // Space is "advance" only where advancing is unambiguous. Skipping a
-      // line takes a deliberate key so a stray space can't bin a rep.
+      // Skipping a line takes a deliberate key so a stray space can't bin a rep.
       if (e.key === 'n' || e.key === 'N') {
         e.preventDefault()
         keyActions.current.skipLine()
@@ -927,27 +1691,96 @@ export default function Drill() {
   const scored = Math.max(0, answers - s.hintsUsed)
   const accuracy = scored ? pct(s.correct, scored) : null
   const elapsed = s.startedAt ? (Date.now() - s.startedAt) / 1000 : 0
-  // The board stays live through feedback too: selecting a piece and dragging
-  // are how you read the position. Only a committed move can answer, and a move
-  // during feedback is ignored (see onBoardMove), so interactivity here is free
-  // of side effects. Only the opponent's beat (and the end of the session)
-  // makes it read-only, and even then only for a moment.
-  const canPlay = (s.phase === 'question' || s.phase === 'feedback') && !!ply?.userMove
+
+  /* ------------------------------------------------------------ history */
+
+  // In history the drill is read-only: no grading, no advancing, no timer. The
+  // board shows the position *after* the ply that was clicked, which is what
+  // "see how I got here" means.
+  const reviewing = !!history && !!line && s.phase !== 'lineDone'
+  const historyPly = reviewing && line ? line.plies[history!.at] : undefined
+  // the position *after* the ply being reviewed: the next ply's pre-move fen,
+  // or the played-out move when the reviewed ply is the last one in the line
+  const historyFen =
+    reviewing && line && historyPly && history
+      ? (line.plies[history.at + 1]?.fen ?? fenAfter(historyPly.fen, historyPly.san))
+      : undefined
+
+  // The board is live in EVERY phase. This is the interaction contract in
+  // AGENTS.md: nothing stops the user from using the board during practice.
+  //
+  // An earlier version disabled the board during 'feedback' so a second move
+  // could not re-grade an already-answered position. That protected the
+  // scheduler at the cost of the product feeling dead — you answered, and the
+  // pieces you could see stopped responding. The guard belongs in onBoardMove
+  // instead: feedback accepts the move, and uses it as an acknowledgement to
+  // continue. History is the one exception, because it is a view of the past
+  // rather than the live rep.
+  const canPlay = !reviewing && s.phase !== 'opponent' && s.phase !== 'done'
   const hinted = s.phase === 'feedback' && !!s.feedback?.hinted
+
+  // A coaching clue read off the pre-move position: it names the idea, never
+  // the move, and is deterministic per position so it cannot drift mid-rep.
+  //
+  // `prevFen` is the position two plies back — the last time the user was asked
+  // something in this line — so the clue engine can prefer what just changed
+  // over a fact that has been true for six plies. `recent` is every clue this
+  // line has already shown, so a fact cannot be repeated back to back.
+  //
+  // The chain is computed whole, from the first asking ply of the line to this
+  // one, rather than read from a ref: the engine's output depends on the clues
+  // before it, so the honest way to get the current one is to replay them. It is
+  // at most eight cheap position reads, memoized on the line, and it is the one
+  // source both the question panel and the review panel read from — reviewing a
+  // past move shows the clue that move got, not the one on screen now.
+  const clues = useMemo<Record<number, Clue>>(() => {
+    if (!line) return {}
+    const side = opening?.side ?? 'white'
+    const recent: Clue[] = []
+    const out: Record<number, Clue> = {}
+    for (let i = 0; i < line.plies.length; i++) {
+      const p = line.plies[i]
+      if (!p.userMove) continue
+      // the last time this side was asked was two plies back
+      const prevFen = i >= 2 ? line.plies[i - 2].fen : null
+      const next = clueFor(p.fen, i, side, { prevFen, recent })
+      recent.push(next)
+      out[i] = next
+    }
+    return out
+  }, [line?.sig, opening?.side])
+
+  const clue = ply ? (clues[s.ply] ?? null) : null
+  // the clue that was showing when the reviewed ply was the question on screen
+  const historyClue = reviewing ? (clues[history!.at] ?? null) : null
 
   /*
    * There is deliberately no tap handler on the board.
    *
    * There used to be one: a tap on an empty square during feedback counted as
-   * "I've read it, carry on". It moved the rep forward without the user asking,
-   * and it fired on the same gesture people use to look at the position, so the
-   * correction vanished mid-thought. Board gestures now only ever mean chess:
-   * select, show dots, move a piece. Leaving feedback is the Next button or
-   * Space/Enter — an explicit act with an obvious affordance on screen.
+   * "I've read it, carry on". It fired on the same gesture people use to look
+   * at the position, so the correction vanished mid-thought. Board gestures
+   * only ever mean chess: select, show dots, move a piece. A correct move
+   * carries on by itself (auto-continue); a miss waits for another move.
    */
 
   // mobile overflow menu (mode + skip live here below lg)
   const [menuOpen, setMenuOpen] = useState(false)
+
+  /*
+   * Keep the newest move in view.
+   *
+   * The strip scrolls sideways on a narrow phone, so a line that has run past the
+   * visible width would otherwise leave the move you just played off screen. This
+   * scrolls the scroller itself and never the page: the board's document position
+   * is untouched, which is the property the box test pins down.
+   */
+  const stripRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = stripRef.current
+    if (!el) return
+    el.scrollLeft = el.scrollWidth
+  }, [s.ply, s.phase, s.index, history?.at])
 
   const setMode = (mode: Mode) => {
     if (s.phase === 'setup' || s.phase === 'empty' || s.phase === 'done') {
@@ -1006,22 +1839,37 @@ export default function Drill() {
   const timerPct = budget > 0 ? Math.min(100, (remain / budget) * 100) : 0
   const exit = () => navigate(s.openingId ? `/opening/${s.openingId}` : '/')
 
-  // under-board status, desktop only — on mobile the prompt sits right there.
-  // Feedback never carries itself on any more, so nothing here promises a
-  // countdown: the caption says what is on the board and nothing more.
-  const status =
-    s.phase === 'feedback'
-      ? hinted
-        ? 'Revealed on the board — read it, then press Next'
-        : s.hintMove
-          ? 'Book move shown in green — press Next when ready'
-          : 'Correct — press Next when ready'
-      : s.phase === 'opponent'
-        ? 'Watch the opponent'
-        : ' '
+  // Under-board status, desktop only — on mobile the prompt sits right there.
+  //
+  // Only states what the panel above does not already say. Nothing here narrates
+  // the mechanics of the app: "the board is live" and "nothing moves on until you
+  // do" describe what the user can already see, and both are gone. In history the
+  // panel already counts the moves, so the caption says nothing at all rather
+  // than saying it twice.
+  const status = reviewing
+    ? ''
+    : s.phase === 'retry'
+      ? 'Book move in green'
+      : s.phase === 'feedback'
+        ? hinted
+          ? 'The book move, played out'
+          : s.feedback?.ok
+            ? autoContinue
+              ? 'Moving on'
+              : ''
+            : 'Book move in green'
+        : s.phase === 'lineDone'
+          ? s.boundary?.last
+            ? 'Last line'
+            : 'Next line'
+          : ' '
 
   // red only for a genuine miss; a hint is study, so no flash at all
-  const miss = s.phase === 'feedback' && !!s.feedback && !s.feedback.ok && !s.feedback.hinted
+  const miss =
+    (s.phase === 'feedback' || s.phase === 'retry') &&
+    !!s.feedback &&
+    !s.feedback.ok &&
+    !s.feedback.hinted
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -1053,9 +1901,17 @@ export default function Drill() {
 
             <div className="relative ml-auto flex shrink-0 items-center gap-4">
               {/* desktop: the full cluster */}
-              <div className="hidden items-center gap-5 lg:flex">
+              <div className="hidden items-center gap-4 lg:flex xl:gap-5">
                 <ModeToggle mode={s.mode} onChange={setMode} />
                 <SpeedControl speed={speed} onChange={setSpeed} />
+                <TextToggle
+                  active={autoContinue}
+                  onClick={() => setAutoContinue(!autoContinue)}
+                  label="Continue automatically after a correct move"
+                  title="Continue automatically after a correct move"
+                >
+                  Auto-next
+                </TextToggle>
                 <button
                   type="button"
                   onClick={skipLine}
@@ -1081,7 +1937,7 @@ export default function Drill() {
               {menuOpen && (
                 <div
                   role="menu"
-                  className="animate-pop absolute top-11 right-1 z-20 w-48 rounded-[2px] border border-rule-2 bg-paper-2 p-1 lg:hidden"
+                  className="animate-pop absolute top-11 right-1 z-20 w-56 rounded-[2px] border border-rule-2 bg-paper-2 p-1 lg:hidden"
                 >
                   <p className="label px-2.5 pt-1 pb-0.5">Speed</p>
                   {SPEEDS.map((sp) => (
@@ -1125,6 +1981,22 @@ export default function Drill() {
                   <div className="my-1 h-px bg-rule" />
                   <button
                     type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={autoContinue}
+                    onClick={() => {
+                      setMenuOpen(false)
+                      setAutoContinue(!autoContinue)
+                    }}
+                    className={`flex min-h-11 w-full cursor-pointer items-center gap-2 px-2.5 py-2 text-left font-sans text-[13px] leading-snug hover:bg-paper-3 ${
+                      autoContinue ? 'text-forest' : 'text-ink-2'
+                    }`}
+                  >
+                    <span className="flex-1">Continue automatically after a correct move</span>
+                    {autoContinue && <Check className="size-3.5 shrink-0" />}
+                  </button>
+                  <div className="my-1 h-px bg-rule" />
+                  <button
+                    type="button"
                     role="menuitem"
                     onClick={() => {
                       setMenuOpen(false)
@@ -1162,17 +2034,31 @@ export default function Drill() {
             fixed footprint for the same reason, and the prompt slot below has a
             minimum height, so feedback appearing cannot push the board.
           */}
-          <div className="mx-auto w-full max-w-[min(100%,62vh,560px)]">
+          {/*
+            `touch-none` lives on this wrapper as a workaround: Board.tsx only
+            gives its squares `touch-none` while `enabled`, so on a read-only
+            board (feedback panel up, opponent replying) a finger on a piece
+            scrolled the page. `touch-action` is inherited, so setting it here
+            covers the board in every phase. Dragging still works because
+            Board.tsx drives it with Pointer Events, not native scrolling.
+          */}
+          <div className="mx-auto w-full max-w-[min(100%,62vh,560px)] touch-none">
+            {/*
+              Deliberately nothing above the board. A history caption lived here
+              for one revision and made the whole board drop 48px the moment
+              reviewing started; the affordance lives in the fixed-height strip
+              below instead, which the board's box does not react to at all.
+            */}
             <div className="board-frame">
               <Board
-                fen={s.boardFen}
+                fen={historyFen ?? s.boardFen}
                 orientation={opening?.side ?? 'white'}
                 onMove={onBoardMove}
                 enabled={canPlay}
-                lastMove={s.lastMove}
-                wrongMove={s.wrongMove}
-                hintMove={s.hintMove}
-                shake={!reduced && !!s.wrongMove}
+                lastMove={reviewing ? null : s.lastMove}
+                wrongMove={reviewing ? null : s.wrongMove}
+                hintMove={reviewing ? null : s.hintMove}
+                shake={!reduced && !reviewing && !!s.wrongMove}
                 showCoordinates={settings.showCoordinates}
                 size="lg"
               />
@@ -1189,24 +2075,69 @@ export default function Drill() {
               />
             </div>
 
-            {/* line map: one rule per ply, played ones in forest */}
+            {/*
+              The move strip: the moves already played in this line, in the
+              editorial notation style, in a fixed-height slot so the board never
+              moves as plies come in.
+
+              Only played plies are rendered — the rest of the line would be the
+              answer to the question on screen. Each played ply is a button: click
+              one to see the board after it, and step through with the arrow keys.
+
+              The notation scrolls sideways at 320px rather than wrapping (a
+              second row would change the height of everything under the board),
+              and it scrolls to the newest move itself. The way back to the live
+              position sits OUTSIDE that scroller, pinned right, so it can never
+              be scrolled out of reach on a narrow phone.
+            */}
             {line && (
-              <div className="mt-2.5 flex w-full items-center gap-[3px]">
-                {line.plies.map((p, i) => (
-                  <span
-                    key={`${line.sig}-${i}`}
-                    title={`${Math.floor(i / 2) + 1}${i % 2 === 0 ? '.' : '...'}${p.san}${p.userMove ? ' (you)' : ''}`}
-                    className={`h-[2px] flex-1 transition-colors ${
-                      i === s.ply
-                        ? 'bg-forest'
-                        : i < s.ply
-                          ? 'bg-forest/40'
-                          : p.userMove
-                            ? 'bg-rule-2'
-                            : 'bg-rule'
-                    }`}
-                  />
-                ))}
+              <div className="mt-2 flex h-11 items-center gap-1">
+                <div
+                  ref={stripRef}
+                  data-move-strip=""
+                  aria-label="Moves so far"
+                  className="flex h-11 min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                >
+                  {s.ply === 0 && <span className="diagram-caption shrink-0">Your first move</span>}
+                  {line.plies.map((p, i) => {
+                    // the position on the board is the one after the last played
+                    // ply, so at a line boundary every ply is already played
+                    const played =
+                      s.phase === 'lineDone' || i < s.ply || (i === s.ply && s.phase === 'feedback')
+                    if (!played) return null
+                    const active = reviewing ? history?.at === i : i === s.ply - 1
+                    const num = Math.floor(i / 2) + 1
+                    return (
+                      <span key={`${line.sig}-${i}`} className="flex shrink-0 items-baseline gap-0.5">
+                        {i % 2 === 0 && <span className="notation-no">{num}.</span>}
+                        <button
+                          type="button"
+                          onClick={() => openHistory(i)}
+                          data-history-ply={i}
+                          aria-current={active ? 'true' : undefined}
+                          className={`notation cursor-pointer rounded-[2px] px-1 text-[14px] leading-6 hover:bg-paper-3 ${
+                            active ? 'bg-forest/10 font-semibold text-forest' : 'text-ink-2'
+                          }`}
+                          title={`Move ${i + 1}${p.userMove ? ' (yours)' : ''}: ${p.san}. Click to review`}
+                        >
+                          {p.san}
+                        </button>
+                      </span>
+                    )
+                  })}
+                </div>
+
+                {reviewing && (
+                  <button
+                    type="button"
+                    onClick={closeHistory}
+                    data-history-return=""
+                    title="Back to the current position"
+                    className="flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[2px] border border-forest/40 px-2 font-sans text-[12px] font-medium text-forest hover:bg-forest/5"
+                  >
+                    Now<span aria-hidden="true">&rarr;</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1219,17 +2150,36 @@ export default function Drill() {
             (taller) feedback card occupy the same footprint, and the board
             above it never has to move when the panel grows */}
         <div className="min-h-[236px] min-w-0 lg:col-start-2 lg:row-start-1 lg:min-h-[280px]">
-          <PromptCard
-            phase={s.phase}
-            mode={s.mode}
-            feedback={s.feedback}
-            pending={s.pending}
-            openingId={line?.openingId ?? ''}
-            plyIndex={s.ply}
-            onGrade={commitGrade}
-            onNext={advance}
-            onHint={hint}
-          />
+          {reviewing && line ? (
+            <HistoryPanel
+              line={line}
+              at={history?.at ?? 0}
+              max={s.ply}
+              clue={historyClue}
+              onClose={closeHistory}
+              onStep={stepHistory}
+            />
+          ) : s.phase === 'lineDone' && s.boundary ? (
+            <BoundaryCard boundary={s.boundary} speed={speed} reduced={reduced} onNext={advanceLine} />
+          ) : (
+            <PromptCard
+              phase={s.phase}
+              mode={s.mode}
+              feedback={s.feedback}
+              pending={s.pending}
+              openingId={line?.openingId ?? ''}
+              plyIndex={s.ply}
+              clue={clue}
+              autoContinue={autoContinue}
+              beatMs={beatMs}
+              reduced={reduced}
+              beatFill={beatFill}
+              onGrade={commitGrade}
+              onNext={advance}
+              onHint={hint}
+              onRetryHint={hint}
+            />
+          )}
         </div>
 
         {/* ------------------------------------------------ ruled stats strip */}
@@ -1256,31 +2206,23 @@ export default function Drill() {
             <kbd className="kbd">H</kbd> hint
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="kbd">Space</kbd> next
+            <kbd className="kbd">
+              <span aria-hidden="true">&larr;</span>
+            </kbd>
+            review
+          </span>
+          <span className="flex items-center gap-1">
+            <kbd className="kbd">Space</kbd> continue
           </span>
           <span className="flex items-center gap-1">
             <kbd className="kbd">1</kbd>
             <kbd className="kbd">4</kbd> grade
           </span>
           <span className="flex items-center gap-1">
-            <kbd className="kbd">N</kbd> skip
-          </span>
-          <span className="flex items-center gap-1">
             <kbd className="kbd">Esc</kbd> exit
           </span>
         </div>
       </div>
-
-      {/* line complete toast — purely decorative, the next line already started */}
-      {toast && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-4">
-          <div
-            className={`${reduced ? '' : 'animate-pop'} flex items-center gap-2 rounded-[2px] border border-moss/40 bg-paper-2 px-4 py-2 font-sans text-[12px] font-medium text-moss`}
-          >
-            <Check className="size-3.5" /> {toast.last ? 'That was the last line' : `Line ${toast.n} done`}
-          </div>
-        </div>
-      )}
 
       {/* wrong-move flash — misses only, never hints */}
       <div
@@ -1386,10 +2328,256 @@ const SpeedControl = ({ speed, onChange }: { speed: Speed; onChange: (s: Speed) 
 )
 
 /**
+ * The line boundary.
+ *
+ * Finishing a line used to be nothing: the next rep started in the same frame as
+ * the last one ended, so the user could not tell that a rep was complete or that
+ * a different line was under way. This is that moment given a shape — a
+ * short beat (LINE_MS, scaled by the speed setting) that says what finished,
+ * shows the line that was just played, and names the first moves of what is
+ * next.
+ *
+ * It is deliberately not a modal. The panel replaces the prompt card in the same
+ * fixed slot, so the board never moves; the heading is the acknowledgement, the
+ * hand-off is one line underneath, and the whole thing dismisses itself. A tap
+ * or any unexempt key lands it early, and the Next button is a plain control for
+ * a slower user. Nothing is required to escape it.
+ */
+const BoundaryCard = ({
+  boundary,
+  speed,
+  reduced,
+  onNext,
+}: {
+  boundary: Boundary
+  speed: Speed
+  reduced: boolean
+  onNext: () => void
+}) => {
+  const moves = boundary.sans.join(' ')
+  return (
+    <section
+      data-boundary=""
+      aria-live="polite"
+      className={`${reduced ? '' : 'animate-pop'} border-t-2 border-moss pt-3`}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <p className="font-serif text-[20px] leading-[1.25] font-[550] text-moss">
+          {boundary.last ? 'Last line complete' : 'Line complete'}
+        </p>
+        <span className="flex shrink-0 items-center gap-1.5 rounded-[2px] border border-moss/40 px-2 py-0.5 font-sans text-[13px] font-medium text-moss">
+          <Check className="size-3.5" aria-hidden />
+          {boundary.lineNo} of {boundary.lineCount}
+        </span>
+      </div>
+
+      <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+        {boundary.openingName}, {boundary.sans.length} moves.
+      </p>
+
+      {/* the line that was just answered, in notation */}
+      <p className="notation mt-1 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-ink-2">
+        {moves}
+      </p>
+
+      {/* the hand-off: what is starting, by its first moves rather than a number */}
+      {boundary.last ? (
+        <p className="mt-3 border-t-2 border-rule pt-3 font-serif text-[14px] leading-normal text-ink-2">
+          That&rsquo;s all {boundary.lineCount} lines — {boundary.correct} of {boundary.scored} correct.
+        </p>
+      ) : (
+        <p className="mt-3 border-t-2 border-rule pt-3 font-serif text-[14px] leading-normal text-ink-2">
+          Next: line {(boundary.nextIndex ?? 0) + 1} of {boundary.lineCount}
+          {boundary.nextSans && boundary.nextSans.length > 0 && (
+            <>
+              {' — '}
+              <span className="notation">
+                {boundary.nextSans.map((san, i) => (
+                  <span key={i}>
+                    {i % 2 === 0 && <span className="notation-no">{Math.floor(i / 2) + 1}.</span>}
+                    {san}{' '}
+                  </span>
+                ))}
+              </span>
+            </>
+          )}
+        </p>
+      )}
+
+      <div className="mt-3">
+        <button type="button" data-next="" onClick={onNext} className="btn-ghost min-h-11 w-full">
+          {boundary.last ? 'See the summary' : 'Next line'}
+        </button>
+      </div>
+
+      {/*
+        The same visible-beat idea as the confirmation rule: a hairline that
+        fills over exactly LINE_MS, so the hand-off can be seen coming and can be
+        ended early. Keyframes are inline (`@keyframes` cannot be added without
+        touching the stylesheet, which this change does not own).
+      */}
+      <style>{'@keyframes boundary-fill{from{width:0%}to{width:100%}}'}</style>
+      <div className="mt-2 h-[2px] w-full overflow-hidden bg-rule" aria-hidden="true">
+        <div
+          className="h-full bg-moss"
+          style={
+            reduced
+              ? { width: '100%' }
+              : { animation: `boundary-fill ${lineMs(speed)}ms linear forwards` }
+          }
+        />
+      </div>
+    </section>
+  )
+}
+
+/**
+ * Reviewing a move already played.
+ *
+ * Read-only by construction: there is no board to touch (canPlay is false while
+ * this is open), no grade button, and no timer. The only affordances are the two
+ * arrows — which step through the moves of this line — and the way back to the
+ * live position.
+ */
+const HistoryPanel = ({
+  line,
+  at,
+  max,
+  clue,
+  onClose,
+  onStep,
+}: {
+  line: Line
+  at: number
+  max: number
+  clue: Clue | null
+  onClose: () => void
+  onStep: (dir: -1 | 1) => void
+}) => {
+  /** how many plies have actually been played, so "of M" is a real count */
+  const played = Math.max(0, max - 1)
+  const ply = line.plies[at]
+  const principle = clue ? getPrinciple(clue.principle) : null
+  return (
+    <section data-history-panel="" className="border-t-2 border-forest pt-3">
+      <div className="flex items-baseline justify-between gap-3">
+        <p className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">Reviewing</p>
+        <span className="shrink-0 font-sans text-[12px] text-ink-3 tabular-nums">
+          Move {at + 1} of {played}
+        </span>
+      </div>
+      <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+        {ply ? (
+          <>
+            <span className="notation font-semibold text-ink">{ply.san}</span>
+            {ply.userMove ? ', yours' : ''}
+            {' — this is where the line stood after it.'}
+          </>
+        ) : (
+          <>The position after that move.</>
+        )}
+      </p>
+
+      {/* the clue for the move that was played, so the reason is reviewable too */}
+      {clue ? (
+        <div className="mt-1 min-h-[58px]">
+          <p className="truncate font-sans text-[12px] leading-4 font-medium text-forest">
+            {clue.specific ? (principle?.name ?? 'Think about') : 'Think about'}
+          </p>
+          <p className="mt-0.5 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-ink-2">
+            {clue.text}
+          </p>
+        </div>
+      ) : (
+        // an opponent's ply never had a clue, so the panel shows the reason the
+        // move itself serves instead of leaving the slot empty
+        <div className="mt-1 min-h-[58px]">
+          <MoveTheory openingId={line.openingId} ply={at} san={ply?.san ?? ''} />
+        </div>
+      )}
+
+      <div className="mt-3 flex items-stretch gap-2">
+        <button
+          type="button"
+          onClick={() => onStep(-1)}
+          disabled={at <= 0}
+          className="btn-ghost min-h-11 w-11 shrink-0 !px-0 disabled:opacity-40"
+          aria-label="Previous move"
+        >
+          <span aria-hidden="true">&larr;</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onStep(1)}
+          className="btn-ghost min-h-11 w-11 shrink-0 !px-0"
+          aria-label={at >= played - 1 ? 'Back to the current position' : 'Next move'}
+        >
+          <span aria-hidden="true">&rarr;</span>
+        </button>
+        <button type="button" onClick={onClose} className="btn-primary min-h-11 flex-1">
+          Back to the current position
+        </button>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * The confirmation beat, made visible.
+ *
+ * A silent, automatic advance is what made a correct move feel like the app
+ * yanking the position away: nothing on screen said a transition was coming. This
+ * is that statement, kept quiet — a hairline that fills over exactly the beat, so
+ * the user can see the change taking shape and can end it with any key or tap.
+ *
+ * The fill itself is written straight to the element from the parent's rAF loop
+ * (`fillRef`), never through state: sixty re-renders of a chessboard to animate
+ * one 2px rule is not a trade worth making. This component is only the geometry.
+ *
+ * Under reduced motion nothing animates, so there is no filling to watch; the
+ * static "Next" affordance carries the meaning instead.
+ */
+const BeatRule = ({
+  ms,
+  reduced,
+  fillRef,
+}: {
+  ms: number
+  reduced: boolean
+  fillRef: RefObject<HTMLDivElement | null>
+}) => {
+  if (reduced) {
+    return (
+      <div
+        data-beat=""
+        data-beat-static=""
+        className="mt-2 flex items-center gap-2"
+        title="The drill carries on by itself"
+      >
+        <span aria-hidden="true" className="h-[2px] w-9 shrink-0 bg-forest/40" />
+        <span className="diagram-caption">Next</span>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      data-beat=""
+      data-beat-rule=""
+      data-beat-ms={ms}
+      aria-hidden="true"
+      className="mt-2 h-[2px] w-full bg-rule"
+    >
+      <div ref={fillRef} className="h-full w-0 bg-forest" />
+    </div>
+  )
+}
+
+/**
  * The one slot under (mobile) or beside (lg) the board. Every phase renders
  * here, so feedback replaces the prompt in place and the board never moves.
- * The reason for the move (MoveTheory) lives inside the feedback block, so it
- * adds no wait and no timer: it is just more text in the same panel.
+ * The reason for the move (MoveTheory) lives inside the feedback and retry
+ * blocks, so it adds no wait: it is more text in the same panel.
  */
 const PromptCard = ({
   phase,
@@ -1398,9 +2586,15 @@ const PromptCard = ({
   pending,
   openingId,
   plyIndex,
+  clue,
+  autoContinue,
+  beatMs,
+  reduced,
+  beatFill,
   onGrade,
   onNext,
   onHint,
+  onRetryHint,
 }: {
   phase: Phase
   mode: Mode
@@ -1410,28 +2604,121 @@ const PromptCard = ({
   openingId: string
   /** 0-based ply inside that line */
   plyIndex: number
+  /** what to think about in this position — never the move itself */
+  clue: Clue | null
+  /** a correct move carries on by itself after a short beat */
+  autoContinue: boolean
+  /** length of the live confirmation beat, or null when there is none */
+  beatMs: number | null
+  /** OS asked for no animation: the beat shows a static affordance instead */
+  reduced: boolean
+  /** the filling rule's element, written to by the parent's rAF loop */
+  beatFill: RefObject<HTMLDivElement | null>
   onGrade: (g: Grade) => void
   onNext: () => void
   onHint: () => void
+  onRetryHint: () => void
 }) => {
   const card = pending?.card
+
+  /*
+   * The clue: what to think about, never what to play. It is read off the
+   * pre-move position and names no move and no square. 'question' and 'retry'
+   * show the same position, so they render this one block. It has a fixed
+   * footprint (label + two clamped lines), so what sits below it stays put
+   * whether the clue runs one line or two.
+   */
+  const principle = clue ? getPrinciple(clue.principle) : null
+  const clueBlock = (
+    <div
+      className="mt-1 min-h-[58px]"
+      title={clue && !clue.specific ? `${principle?.name ?? ''}` : undefined}
+    >
+      {clue && (
+        <>
+          <p className="truncate font-sans text-[12px] leading-4 font-medium text-forest">
+            {/* a generic clue must not wear a principle name it never verified: the name reads as an instruction about which piece to move */}
+            {clue.specific ? (principle?.name ?? 'Think about') : 'Think about'}
+          </p>
+          <p
+            title={clue.text}
+            className="mt-0.5 line-clamp-2 font-serif text-[13.5px] leading-[1.45] text-ink-2"
+          >
+            {clue.text}
+          </p>
+        </>
+      )}
+    </div>
+  )
 
   if (phase === 'question') {
     return (
       <section className="border-t-2 border-forest pt-3">
         <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">Your move</h2>
-        <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
-          {mode === 'blitz'
-            ? 'Beat the clock: tap or drag the book move.'
-            : 'Tap or drag the book move.'}
+
+        {clueBlock}
+
+        <p className="mt-1 font-serif text-[14px] leading-normal text-ink-3">
+          {mode === 'blitz' ? 'Beat the clock.' : 'Tap or drag the book move.'}
         </p>
         <button type="button" onClick={onHint} className="btn-ghost mt-3 min-h-11 w-full">
           Show me this move
           <span className="kbd hidden sm:inline-flex">H</span>
         </button>
-        {mode === 'guided' && (
-          <p className="diagram-caption mt-1.5">Stuck? Hints are free. They just show you the move.</p>
-        )}
+      </section>
+    )
+  }
+
+  /*
+   * A miss with the board left live. The card already took its lapse, so
+   * there is nothing to grade here and no grade buttons: the obvious next
+   * action is another move on the board. Showing the move and skipping ahead
+   * are the two ways out that are not a move.
+   */
+  if (phase === 'retry' && feedback) {
+    const again = feedback.misses > 1
+    return (
+      <section className="animate-pop border-t-2 border-clay pt-3">
+        <div className="flex items-baseline justify-between gap-3">
+          <p className="font-serif text-[20px] leading-[1.25] font-[550] text-clay">
+            {again ? 'Still not the book move' : 'Not the book move'}
+          </p>
+          <span className="shrink-0 font-sans text-[12px] text-ink-3 tabular-nums">
+            Attempt {feedback.misses}
+          </span>
+        </div>
+        <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+          The book plays <span className="notation font-semibold text-ink">{feedback.expected}</span>.
+          {feedback.played && (
+            <>
+              {' '}
+              You played <span className="notation font-semibold text-clay">{feedback.played}</span>.
+            </>
+          )}
+        </p>
+
+        {/* the same position as the question, so the same clue */}
+        {clueBlock}
+
+        <div className="mt-3 flex gap-2">
+          <button type="button" onClick={onRetryHint} className="btn-ghost min-h-11 flex-1">
+            Show me this move
+            <span className="kbd hidden sm:inline-flex">H</span>
+          </button>
+          <button type="button" data-next="" onClick={onNext} className="btn-quiet min-h-11 shrink-0 text-ink-3">
+            Skip ahead
+            <span className="kbd">Space</span>
+          </button>
+        </div>
+
+        <div className="mt-3 border-t-2 border-rule pt-3">
+          <MoveTheory openingId={openingId} ply={plyIndex} san={feedback.expected} />
+        </div>
+
+        <p className="mt-3 font-sans text-[12px] text-ink-3">
+          One miss, however many tries. Back in{' '}
+          <span className="text-ink-2">{shortInterval(feedback.interval)}</span>
+        </p>
       </section>
     )
   }
@@ -1443,40 +2730,54 @@ const PromptCard = ({
           <Spinner className="size-3.5" />
           <span className="font-serif text-[20px] leading-[1.25] font-[550] text-ink-2">Opponent replying</span>
         </div>
-        <p className="diagram-caption mt-1">Watch the move, then it&apos;s your turn again.</p>
       </section>
     )
   }
 
   const expected = feedback.expected
+  // The principle behind the move, as a one-line chip. The full reason is the
+  // MoveTheory block below; naming the principle here means the beat's payload is
+  // two short rows that fit in 900ms, not a paragraph that does not.
+  const why = getMoveTheory(openingId, plyIndex, expected)
 
   /*
    * The Next affordance, shared by every feedback path.
    *
-   * Feedback is always waiting for a person now, so "what do I do next" has to
-   * be visible rather than guessed. It sits directly under the verdict — not at
-   * the bottom of the panel — because on a short phone the explanation runs
-   * past the fold, and a primary action you have to scroll to find makes a
-   * waiting drill look frozen. It names the key that also works, and it is the
-   * only thing on the screen that leaves the position: nothing else advances,
-   * no board tap and no timer. `data-next` is one stable hook for tests and
-   * assistive tech.
+   * It sits directly under the verdict — not at the bottom of the panel —
+   * because on a short phone the explanation runs past the fold, and a primary
+   * action you have to scroll to find makes a waiting drill look frozen. It
+   * names the key that also works. On the auto-continue beat it reads
+   * "Moving on…" and stays clickable, so a tap skips the rest of the beat.
+   * `data-next` is one stable hook for tests and assistive tech.
    */
-  const nextButton = (label: string) => (
+  const nextButton = (label: string, caption?: string, quiet = false) => (
     <div className="mt-3">
       <button
         type="button"
         data-next=""
         onClick={onNext}
-        className="btn-primary min-h-11 w-full"
+        className={`${quiet ? 'btn-ghost' : 'btn-primary'} min-h-11 w-full`}
       >
         {label}
-        <span className="kbd !border-paper/40 !bg-transparent !text-paper/90">Space</span>
+        <span className={quiet ? 'kbd' : 'kbd !border-paper/40 !bg-transparent !text-paper/90'}>Space</span>
       </button>
-      <p className="diagram-caption mt-1.5">
-        The board stays live: tap a piece to look around. Nothing moves on until you do.
-      </p>
+      {caption && <p className="diagram-caption mt-1.5">{caption}</p>}
     </div>
+  )
+  // The caption under the beat's Next button. The button already prints the key
+  // that works, so the caption only has to say what holding does — the one thing
+  // a gesture cannot show on its own.
+  const autoCaption = 'Press and hold the reason to keep it.'
+
+  // The confirmation the auto-continue beat is showing: a tick and the move.
+  const tick = (san: string | null) => (
+    <span
+      aria-live="polite"
+      className="inline-flex shrink-0 items-center gap-1.5 rounded-[2px] border border-moss/40 px-2 py-0.5 font-sans text-[13px] font-medium text-moss"
+    >
+      <Check className="size-3.5" aria-hidden />
+      <span className="notation">{san}</span>
+    </span>
   )
 
   // A hint: calm, the reason is the payload. No red anywhere on this path.
@@ -1488,7 +2789,6 @@ const PromptCard = ({
         <p className="font-serif text-[20px] leading-[1.25] font-[550] text-forest">
           Here it is: <span className="notation">{expected}</span>
         </p>
-        <p className="diagram-caption mt-0.5">The book move, played out so you can see it.</p>
 
         {nextButton('Got it — next move')}
 
@@ -1496,47 +2796,103 @@ const PromptCard = ({
           <MoveTheory openingId={openingId} ply={plyIndex} san={expected} />
         </div>
 
-        <div className="mt-3 flex items-center justify-between gap-2 font-sans text-[12px] text-ink-3">
-          <span className="truncate">
-            Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span>. Back in{' '}
-            {shortInterval(feedback.interval)}
-          </span>
-          <span className="shrink-0 text-ink-4">take your time</span>
+        <p className="mt-3 font-sans text-[12px] text-ink-3">
+          Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span>. Back in{' '}
+          {shortInterval(feedback.interval)}
+        </p>
+      </section>
+    )
+  }
+
+  // Wrong first, right on the retry. Celebrate it, but the card keeps the
+  // lapse it took on the miss, so there are no grade buttons to re-score it.
+  if (feedback.ok && feedback.recovered) {
+    return (
+      <section className="animate-pop border-t-2 border-moss pt-3">
+        <div className="flex items-center justify-between gap-3">
+          <p className="font-serif text-[20px] leading-[1.25] font-[550] text-moss">There it is</p>
+          {tick(feedback.played)}
         </div>
+        <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+          You played <span className="notation font-semibold text-ink">{feedback.played}</span>.
+        </p>
+
+        {/* the beat, visible: fills over the exact ms before the line carries on */}
+        {beatMs !== null && (
+          <BeatRule
+            key={`beat-${pending?.id ?? 0}-${beatMs}`}
+            ms={beatMs}
+            reduced={reduced}
+            fillRef={beatFill}
+          />
+        )}
+
+        {autoContinue ? nextButton('Moving on…', autoCaption, true) : nextButton('Next move')}
+
+        {/* `data-beat-hold`: press and hold the reason to pause the beat */}
+        <div data-beat-hold="" className="mt-3 border-t-2 border-rule pt-3">
+          <MoveTheory openingId={openingId} ply={plyIndex} san={expected} />
+        </div>
+
+        <p className="mt-3 font-sans text-[12px] text-ink-3">
+          Still counted as a miss, so it comes back in{' '}
+          <span className="text-ink-2">{shortInterval(feedback.interval)}</span>
+        </p>
       </section>
     )
   }
 
   const ok = feedback.ok
   return (
-    // The verdict STAYS until the user leaves it: nobody is asked to read a
-    // correction against a timer. Next or Space/Enter is what moves on; the
-    // board does not, because a tap there is how you study the position.
+    // A correct answer with auto-continue on leaves on the beat. Everything
+    // else here (a timeout, a miss with auto-continue off, a correct answer
+    // with it off) stays until Next, Space/Enter or a grade.
     <section className={`animate-pop border-t-2 pt-3 ${ok ? 'border-moss' : 'border-clay'}`}>
-      <p className={`font-serif text-[20px] leading-[1.25] font-[550] ${ok ? 'text-moss' : 'text-clay'}`}>
-        {ok ? 'Correct' : feedback.timedOut ? 'Out of time' : 'Not the book move'}
-      </p>
-      <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
-        {ok ? (
-          <>
-            You played <span className="notation font-semibold text-ink">{feedback.played}</span>.
-          </>
-        ) : (
-          <>
-            The book plays <span className="notation font-semibold text-ink">{expected}</span>.
-            {feedback.played && feedback.played !== expected && (
-              <>
-                {' '}
-                You played <span className="notation font-semibold text-clay">{feedback.played}</span>.
-              </>
-            )}
-          </>
-        )}
-      </p>
+      <div className="flex items-center justify-between gap-3">
+        <p className={`font-serif text-[20px] leading-[1.25] font-[550] ${ok ? 'text-moss' : 'text-clay'}`}>
+          {ok ? 'Correct' : feedback.timedOut ? 'Out of time' : 'Not the book move'}
+        </p>
+        {ok && tick(feedback.played)}
+      </div>
+      {/*
+        A correct answer says everything it needs to in the tick and the reason
+        chip: the tick names the move in notation, the chip names the principle it
+        served. There is deliberately no second sentence here — "You played e4."
+        spent 540ms of a 900ms beat repeating the tick, and prose under prose is
+        what made the payload too long to read in the beat it was given.
+      */}
+      {!ok && (
+        <p className="mt-0.5 font-serif text-[14px] leading-normal text-ink-3">
+          The book plays <span className="notation font-semibold text-ink">{expected}</span>.
+          {feedback.played && feedback.played !== expected && (
+            <>
+              {' '}
+              You played <span className="notation font-semibold text-clay">{feedback.played}</span>.
+            </>
+          )}
+        </p>
+      )}
 
-      {nextButton('Next move')}
+      {ok && why?.principle && (
+        <p className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="label">Because</span>
+          <PrincipleChip principle={why.principle} />
+        </p>
+      )}
 
-      <div className="mt-3 border-t-2 border-rule pt-3">
+      {ok && autoContinue && beatMs !== null && (
+        <BeatRule
+          key={`beat-${pending?.id ?? 0}-${beatMs}`}
+          ms={beatMs}
+          reduced={reduced}
+          fillRef={beatFill}
+        />
+      )}
+
+      {ok && autoContinue ? nextButton('Moving on…', autoCaption) : nextButton('Next move')}
+
+      {/* `data-beat-hold`: press and hold the reason to pause the beat */}
+      <div data-beat-hold="" className="mt-3 border-t-2 border-rule pt-3">
         <MoveTheory openingId={openingId} ply={plyIndex} san={expected} />
       </div>
 
@@ -1558,13 +2914,10 @@ const PromptCard = ({
             </div>
           </>
         ) : (
-          <div className="flex items-center justify-between gap-2 font-sans text-[12px] text-ink-3">
-            <span>
-              Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span>. Next in{' '}
-              <span className="text-ink-2">{shortInterval(feedback.interval)}</span>
-            </span>
-            <span className="text-ink-4">yours to turn</span>
-          </div>
+          <p className="font-sans text-[12px] text-ink-3">
+            Graded <span className="font-medium text-ink-2">{GRADE_LABEL[feedback.grade].toLowerCase()}</span>. Next in{' '}
+            <span className="text-ink-2">{shortInterval(feedback.interval)}</span>
+          </p>
         )}
       </div>
     </section>

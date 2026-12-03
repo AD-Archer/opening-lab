@@ -371,16 +371,25 @@ function whenText(ms) {
 /**
  * The home page asks "what should I do right now?".
  *
- *   1. the opening you drilled last, if it still has cards waiting  -> last-trained
- *   2. otherwise the opening with the most due cards                -> most-due
- *   3. otherwise an opening you have not started yet                -> starter
+ *   1. a starred opening with cards due, most due first            -> starred
+ *   2. otherwise the opening you drilled last, if cards are due     -> last-trained
+ *   3. otherwise the opening with the most due cards                -> most-due
+ *   4. otherwise an opening you have not started yet                -> starter
+ *   5. otherwise keep the last opening warm (nothing is due)        -> last-trained
+ *
+ * Stars come first because they are the practice queue the reader built by
+ * hand: pinning an opening is a statement that they want it in front of them,
+ * and it outranks both the biggest queue elsewhere and the line they happened
+ * to touch most recently. A starred opening with nothing due does *not*
+ * qualify — the queue decides which due opening wins, it does not invent work —
+ * so a queue that is fully up to date falls straight through to step 2.
  */
 router.get('/suggestion', async (req, res) => {
   try {
     const userId = req.userId
     const now = Date.now()
 
-    const [dueRows, totalRows, stateRows] = await Promise.all([
+    const [dueRows, totalRows, stateRows, starRows] = await Promise.all([
       query(
         `SELECT opening_id, COUNT(*)::int AS due
            FROM cards WHERE user_id = $1 AND due_at <= $2
@@ -396,10 +405,12 @@ router.get('/suggestion', async (req, res) => {
         'SELECT last_opening_id, last_trained_at FROM training_state WHERE user_id = $1',
         [userId],
       ),
+      query('SELECT opening_id FROM starred_openings WHERE user_id = $1', [userId]),
     ])
 
     const dueByOpening = new Map(dueRows.rows.map((r) => [r.opening_id, r.due]))
     const totalByOpening = new Map(totalRows.rows.map((r) => [r.opening_id, r.total]))
+    const starred = new Set(starRows.rows.map((r) => r.opening_id))
     const state = stateRows.rows[0] ?? null
     const lastTrainedAt = state?.last_trained_at == null ? null : Number(state.last_trained_at)
 
@@ -407,16 +418,26 @@ router.get('/suggestion', async (req, res) => {
     let reason = null
     let why = ''
 
-    // 1. keep the streak: the opening you were just working on
+    // 1. the queue you starred, most due first. `dueRows` is already sorted by
+    //    due desc then id asc, so the first starred row wins and ties stay
+    //    alphabetical — the same tie-break the unstarred fallback uses.
+    const pinned = dueRows.rows.find((r) => starred.has(r.opening_id) && r.due > 0)
+    if (pinned) {
+      openingId = pinned.opening_id
+      reason = 'starred'
+      why = `You starred this one, and ${plural(pinned.due, 'position is', 'positions are')} due here.`
+    }
+
+    // 2. keep the streak: the opening you were just working on
     const lastId = state?.last_opening_id ?? null
     const lastDue = lastId ? dueByOpening.get(lastId) ?? 0 : 0
-    if (lastId && lastDue > 0) {
+    if (!openingId && lastId && lastDue > 0) {
       openingId = lastId
       reason = 'last-trained'
       why = `You drilled this ${whenText(lastTrainedAt)} and ${plural(lastDue, 'position is', 'positions are')} waiting.`
     }
 
-    // 2. the biggest queue
+    // 3. the biggest queue anywhere
     if (!openingId) {
       const top = dueRows.rows[0]
       if (top && top.due > 0) {
@@ -426,7 +447,7 @@ router.get('/suggestion', async (req, res) => {
       }
     }
 
-    // 3. something brand new
+    // 4. something brand new
     if (!openingId) {
       const untouched = LIBRARY_OPENING_IDS.find((id) => !totalByOpening.has(id))
       if (untouched) {
@@ -439,7 +460,7 @@ router.get('/suggestion', async (req, res) => {
       }
     }
 
-    // 4. everything is scheduled and nothing is due: keep the last opening warm
+    // 5. everything is scheduled and nothing is due: keep the last opening warm
     if (!openingId) {
       openingId = lastId ?? LIBRARY_OPENING_IDS[0]
       reason = 'last-trained'

@@ -1,0 +1,103 @@
+# Opening Lab — app + Postgres, ready for a fresh host.
+#
+#   cp .env.example .env && $EDITOR .env      # set POSTGRES_PASSWORD, ADMIN_EMAIL, WEBAUTHN_*
+#   docker compose up -d --build
+#   docker compose logs -f app
+#
+# No password is written in this file. POSTGRES_PASSWORD is required (`:?` makes
+# compose refuse to start without it), and the app's DATABASE_URL is derived from
+# it so the two can never drift apart.
+#
+# See DEPLOY.md for the WebAuthn caveat (passkeys need HTTPS and an exact RP/origin
+# match) and for backup/restore.
+
+name: opening-lab
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-opening_lab}
+      POSTGRES_USER: ${POSTGRES_USER:-opening_lab}
+      # Required: no default, so a stack can never come up with a known password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Deterministic collation, and checksums on: a half-written page is caught
+      # by the database instead of surfacing as a corrupt card six months later.
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+      TZ: ${TZ:-UTC}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # -U/-d matter: pg_isready with no arguments reports "ready" during the
+      # initdb restart window, before the real database accepts connections.
+      test:
+        ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -h 127.0.0.1']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    # Not published: only the app needs to reach it, and a published 5432 is the
+    # single most common way a self-hosted Postgres ends up on a scanner's list.
+    # For `psql` from the host: `docker compose exec db psql -U opening_lab -d opening_lab`
+    expose:
+      - '5432'
+    networks:
+      - internal
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Baked into index.html, robots.txt and sitemap.xml. Must be the URL a
+        # browser actually uses, or canonicals and social cards point elsewhere.
+        VITE_SITE_URL: ${VITE_SITE_URL:?set VITE_SITE_URL in .env}
+    image: opening-lab:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: '8787'
+      # Built from the same variables the db service uses, so there is one source
+      # of truth for the credentials. A DATABASE_URL in .env is ignored here on
+      # purpose: inside the compose network the host is always `db`.
+      DATABASE_URL: postgres://${POSTGRES_USER:-opening_lab}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-opening_lab}
+    ports:
+      - '${APP_PORT:-8787}:8787'
+    # The server applies schema.sql on boot and then serves; nine seconds is the
+    # graceful-shutdown budget in server/index.js, so give Docker room for it.
+    stop_grace_period: 15s
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # Runs as the image's unprivileged user; the filesystem is read-only apart
+    # from /tmp, which node and V8 want for a few scratch files.
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal
+
+volumes:
+  pgdata:
+    name: opening-lab-pgdata
+
+networks:
+  internal:
+    driver: bridge

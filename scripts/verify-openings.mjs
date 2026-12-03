@@ -95,6 +95,37 @@ function pick(text, re) {
 
 /* ------------------------------------------------------------- validation */
 
+/*
+ * Facet vocabulary. These lists MUST stay byte-identical to the union types in
+ * src/lib/types.ts (Structure, Style, Method, TheoryLoad, PawnStructure). This
+ * script cannot import types, so they are duplicated here and enforced below —
+ * add a value in one place, add it in the other, or the run fails.
+ */
+const STRUCTURES = ['open', 'semi-open', 'closed', 'semi-closed', 'asymmetrical']
+const STYLES = ['tactical', 'positional', 'solid', 'aggressive', 'universal']
+const METHODS = ['gambit', 'system', 'mainline', 'hypermodern', 'counterattack']
+const THEORY_LOADS = ['light', 'moderate', 'heavy']
+const PAWN_STRUCTURES = [
+  'fixed-center',
+  'tension',
+  'iqp',
+  'hanging-pawns',
+  'fianchetto',
+  'doubled-pawns',
+  'space-grab',
+  'symmetrical',
+]
+
+/** One entry per single-valued facet dimension, in report order. */
+const SINGLE_VALUED = [
+  { key: 'structure', label: 'structure', allowed: STRUCTURES },
+  { key: 'style', label: 'style', allowed: STYLES },
+  { key: 'method', label: 'method', allowed: METHODS },
+  { key: 'theory', label: 'theory', allowed: THEORY_LOADS },
+]
+
+const MAX_PAWNS = 3
+
 const failures = []
 const warnings = []
 
@@ -283,6 +314,54 @@ function checkExplanations(opening, id) {
   return { ok, bad, total: ok + bad }
 }
 
+/**
+ * Facets are the filterable classification (see src/lib/types.ts). Each
+ * single-valued dimension must hold exactly one allowed string, `pawns` must be
+ * a 1-3 item array of distinct allowed values, and `symmetrical` a boolean.
+ * Returns the opening's facets (or null) so the report can build distributions.
+ */
+function checkFacets(opening, id) {
+  const facets = opening.facets
+  if (facets === null || typeof facets !== 'object' || Array.isArray(facets)) {
+    fail(id, `facets must be an object, got ${describe(facets)}`)
+    return null
+  }
+
+  for (const { key, allowed } of SINGLE_VALUED) {
+    const value = facets[key]
+    if (value === undefined) {
+      fail(id, `facets.${key} is missing`)
+    } else if (!allowed.includes(value)) {
+      fail(id, `facets.${key} "${String(value)}" is not one of ${allowed.join(' | ')}`)
+    }
+  }
+
+  const pawns = facets.pawns
+  if (!Array.isArray(pawns)) {
+    fail(id, `facets.pawns must be an array, got ${describe(pawns)}`)
+  } else if (pawns.length === 0) {
+    fail(id, 'facets.pawns must not be empty')
+  } else if (pawns.length > MAX_PAWNS) {
+    fail(id, `facets.pawns has ${pawns.length} entries, max ${MAX_PAWNS}`)
+  } else {
+    const seen = new Set()
+    for (const p of pawns) {
+      if (!PAWN_STRUCTURES.includes(p)) {
+        fail(id, `facets.pawns value "${String(p)}" is not one of ${PAWN_STRUCTURES.join(' | ')}`)
+      } else if (seen.has(p)) {
+        fail(id, `facets.pawns lists "${p}" twice`)
+      }
+      seen.add(p)
+    }
+  }
+
+  if (typeof facets.symmetrical !== 'boolean') {
+    fail(id, `facets.symmetrical must be a boolean, got ${describe(facets.symmetrical)}`)
+  }
+
+  return facets
+}
+
 function checkStructure(opening, ids) {
   const id = opening.id ?? '<missing id>'
   for (const field of ['id', 'name', 'eco', 'side', 'family', 'summary', 'lines', 'difficulty', 'tags']) {
@@ -290,6 +369,9 @@ function checkStructure(opening, ids) {
       fail(id, `missing required field "${field}"`)
     }
   }
+  // The text fallback cannot see `facets` (it only scrapes id/side/lines), so
+  // checking them there would report false failures for every opening.
+  const facets = degraded ? null : checkFacets(opening, id)
   const explain = skipExplanations
     ? { ok: 0, bad: 0, total: 0 }
     : checkExplanations(opening, id)
@@ -323,7 +405,7 @@ function checkStructure(opening, ids) {
     fail(id, `needs >= 3 lines, has ${opening.lines?.length ?? 0}`)
   }
 
-  return explain
+  return { ...explain, facets }
 }
 
 /* ------------------------------------------------------------------- main */
@@ -341,6 +423,7 @@ if (!Array.isArray(openings) || openings.length === 0) {
 
 const ids = new Set()
 const rows = []
+const facetRows = []
 let totalLines = 0
 let totalCards = 0
 let totalExplainOk = 0
@@ -459,6 +542,7 @@ for (const opening of openings) {
   }
 
   perSide[opening.side] = (perSide[opening.side] ?? 0) + 1
+  if (explain.facets) facetRows.push({ id, ...explain.facets })
   totalLines += lines.length
   totalCards += cards
   totalExplainOk += explain.ok
@@ -519,6 +603,71 @@ console.log(
     : `explanations: ${totalExplainOk}/${totalExplainOk + totalExplainBad} field checks ok ` +
         `(idea, character, structure, plans.white, plans.black, keyIdeas per opening)`,
 )
+
+/* ----------------------------------------------- facet distribution table */
+
+/**
+ * Print the spread of every dimension across the library and flag lazy
+ * classification. A dimension where one value covers >70% of the openings is
+ * not filtering anything; a value used by exactly one opening is suspicious but
+ * sometimes legitimate (the only gambit in the book), so it only warns.
+ */
+const DEGENERATE_SHARE = 0.7
+
+function distribution(values) {
+  const counts = new Map()
+  for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1)
+  return counts
+}
+
+function facetReport(facetRows) {
+  if (facetRows.length === 0) {
+    console.log('facets: not checked (degraded text fallback)')
+    return
+  }
+
+  console.log('\nfacets:')
+  for (const { label, allowed } of SINGLE_VALUED) {
+    const counts = distribution(facetRows.map((r) => r[label]))
+    const cells = allowed.map((v) => `${v} ${counts.get(v) ?? 0}`).join(' | ')
+    console.log(`  ${pad(label + ':', 12)}${cells}`)
+
+    const total = facetRows.length
+    const [topValue, topCount] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? []
+    if (topCount / total > DEGENERATE_SHARE) {
+      warnings.push(
+        `facets.${label}: ${topCount}/${total} openings are "${topValue}" ` +
+          `(${Math.round((topCount / total) * 100)}%) — this dimension cannot filter anything`,
+      )
+    }
+    for (const v of allowed) {
+      if (counts.get(v) === 1) {
+        const only = facetRows.find((r) => r[label] === v)
+        warnings.push(`facets.${label}: "${v}" is used by only one opening (${only.id})`)
+      }
+    }
+  }
+
+  const pawnCounts = distribution(facetRows.flatMap((r) => r.pawns))
+  const pawnCells = PAWN_STRUCTURES.map((v) => `${v} ${pawnCounts.get(v) ?? 0}`).join(' | ')
+  console.log(`  ${pad('pawns:', 12)}${pawnCells}`)
+  for (const v of PAWN_STRUCTURES) {
+    if (pawnCounts.get(v) === 1) {
+      const only = facetRows.filter((r) => r.pawns.includes(v)).map((r) => r.id)
+      warnings.push(`facets.pawns: "${v}" occurs in only one opening (${only.join(', ')})`)
+    } else if (!pawnCounts.has(v)) {
+      warnings.push(`facets.pawns: "${v}" is never used — drop it from the vocabulary or use it`)
+    }
+  }
+
+  const sym = facetRows.filter((r) => r.symmetrical).length
+  console.log(`  ${pad('symmetrical:', 12)}true ${sym} | false ${facetRows.length - sym}`)
+  if (sym === 0 || sym === facetRows.length) {
+    warnings.push(`facets.symmetrical: all ${facetRows.length} openings have the same value`)
+  }
+}
+
+facetReport(facetRows)
 
 if (warnings.length) {
   console.log(`\nnotes (${warnings.length}):`)

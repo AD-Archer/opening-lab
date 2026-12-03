@@ -181,8 +181,14 @@ export default function Requests() {
       } else if (err instanceof ApiError && err.status === 429) {
         setFormError('That is plenty of requests for one day. Give us time to read them.')
       } else if (err instanceof ApiError && err.status === 409) {
-        // Duplicate pending request — the server's sentence is the right one.
-        setFormError(err.message)
+        // Duplicate pending request: the right answer is reassurance, not an
+        // error. Clear the field so the message does not read as a repost.
+        setFormError(null)
+        setSent(
+          `${known ? `${known.eco}, ${known.name}` : trimmed} is already in the queue from an earlier request. Nothing more to send.`,
+        )
+        setOpening('')
+        setReason('')
       } else {
         setFormError(err instanceof Error ? err.message : 'That did not send. Try again.')
       }

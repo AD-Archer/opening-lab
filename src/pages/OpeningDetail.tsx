@@ -4,18 +4,21 @@
 // point of the page), then the repertoire with the reason for the selected move
 // directly under it, the plain-English guide, the principles glossary, progress
 // and a quiet reset. Clicking a move in the line tree walks the board there.
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Chess } from 'chess.js'
 import { useApp } from '../App'
 import { cardsForOpening, getOpening, getTree } from '../lib/store'
-import type { Opening } from '../lib/types'
+import type { GameRecord, Opening } from '../lib/types'
+import { api } from '../lib/api'
+import { fenAtPly, gamesForOpening, record, type MatchedGame } from '../lib/match'
 import { isMature } from '../lib/srs'
 import { maxDepth, nodeAt, renderLines } from '../lib/tree'
 import { Board } from '../components/Board'
+import { BoardPreview } from '../components/BoardPreview'
 import { LineTree } from '../components/LineTree'
 import { MoveTheory, PrinciplesGlossary, TheoryPanel } from '../components/Theory'
-import { EmptyState, Progress, SectionTitle, Stat } from '../components/ui'
+import { Badge, EmptyState, Progress, SectionTitle, Spinner, Stat } from '../components/ui'
 
 const START_FEN = new Chess().fen()
 
@@ -349,6 +352,8 @@ export default function OpeningDetail() {
 
           <PrinciplesGlossary />
 
+          <YourGames opening={opening} />
+
           <section className="border-t border-rule-2 pt-4">
             <SectionTitle
               hint="Where you are with this opening. The scheduler keeps it moving."
@@ -522,5 +527,320 @@ function OpeningGuide({ opening, depth }: { opening: Opening; depth: number }) {
         </div>
       )}
     </section>
+  )
+}
+
+/* ------------------------------------------------------- your real games */
+
+/**
+ * Where the mistakes drill will live, once Drill can be scoped to positions.
+ *
+ * Contract for the drill: `/drill/:id?focus=mistakes&positions=<base64url JSON>`,
+ * honored when Drill reads `useSearchParams().get('focus') === 'mistakes'` and
+ * restricts its card list to the positions in `positions`, a base64url-encoded
+ * JSON array of `{ fen: string, playedSan: string, bookSan: string[] }`.
+ * Drill does not read any query parameter yet, so the action stays disabled.
+ * Flip MISTAKES_DRILL_READY to true once it does.
+ */
+const MISTAKES_DRILL_URL = (openingId: string, positions: MistakePosition[]) =>
+  `/drill/${openingId}?focus=mistakes&positions=${toBase64Url(JSON.stringify(positions))}`
+const MISTAKES_DRILL_READY: boolean = false
+
+interface MistakePosition {
+  fen: string
+  playedSan: string
+  bookSan: string[]
+}
+
+/** FENs and SAN are plain ASCII, so btoa is safe without a UTF-8 detour. */
+const toBase64Url = (s: string) =>
+  btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+const GAMES_PREVIEW = 12
+
+/**
+ * The user's own games in this opening: a score line, the action that turns
+ * the places they left the book into practice, and a ruled list of games, each
+ * with a small diagram of the position where it left the book. Loads on its
+ * own and fails on its own: the theory above never depends on it.
+ */
+function YourGames({ opening }: { opening: Opening }) {
+  const [games, setGames] = useState<GameRecord[] | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const [showAll, setShowAll] = useState(false)
+  const noteId = useId()
+  const listId = useId()
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setFailed(false)
+    try {
+      setGames(await api.getGames(500))
+    } catch {
+      setFailed(true)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  useEffect(() => setShowAll(false), [opening.id])
+
+  const mine = useMemo(() => (games ? gamesForOpening(opening, games) : []), [opening, games])
+  const tally = useMemo(() => record(mine), [mine])
+
+  // One position per place the book was left, however many games reached it.
+  const mistakes = useMemo(() => {
+    const seen = new Set<string>()
+    const out: MistakePosition[] = []
+    for (const { deviation } of mine) {
+      if (!deviation) continue
+      const key = `${deviation.fen}|${deviation.bookPrefix.length}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ fen: deviation.fen, playedSan: deviation.playedSan, bookSan: deviation.bookSan })
+    }
+    return out
+  }, [mine])
+
+  const shown = showAll ? mine : mine.slice(0, GAMES_PREVIEW)
+  const drillLink = (
+    <Link
+      to={`/drill/${opening.id}`}
+      className="font-sans text-[13px] text-forest underline underline-offset-4"
+    >
+      Drill this opening
+    </Link>
+  )
+
+  let body: ReactNode
+  if (loading && !games) {
+    body = (
+      <p className="flex items-center gap-2 font-serif text-[14px] text-ink-3">
+        <Spinner /> Loading your games…
+      </p>
+    )
+  } else if (failed && !games) {
+    body = (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <p className="font-serif text-[14px] text-ink-3">Your games couldn't be loaded just now.</p>
+        <button type="button" onClick={() => void load()} className="btn-quiet !min-h-8 !px-2.5 !py-1">
+          Try again
+        </button>
+      </div>
+    )
+  } else if (mine.length === 0) {
+    body = (
+      <div className="flex flex-col gap-2">
+        <p className="font-serif text-[14px] leading-normal text-ink-3">
+          None of your imported games reached this opening yet.
+        </p>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <Link to="/insights" className="font-sans text-[13px] text-forest underline underline-offset-4">
+            Import your games
+          </Link>
+          {drillLink}
+        </div>
+      </div>
+    )
+  } else {
+    body = (
+      <>
+        <p className="font-serif text-[17px] leading-snug text-ink tabular-nums">
+          <span aria-hidden="true">
+            {tally.total} {tally.total === 1 ? 'game' : 'games'} · {tally.wins}W {tally.losses}L{' '}
+            {tally.draws}D · {tally.winRate}%
+          </span>
+          <span className="sr-only">
+            {tally.total} {tally.total === 1 ? 'game' : 'games'}: {tally.wins} won, {tally.losses} lost,{' '}
+            {tally.draws} drawn, {tally.winRate}% won
+          </span>
+        </p>
+
+        {mistakes.length > 0 && (
+          <div className="mt-4 flex flex-col gap-1.5 border-y border-rule py-3">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              {MISTAKES_DRILL_READY ? (
+                <Link to={MISTAKES_DRILL_URL(opening.id, mistakes)} className="btn-primary">
+                  Train your mistakes in this opening
+                </Link>
+              ) : (
+                <button type="button" className="btn-primary" disabled aria-describedby={noteId}>
+                  Train your mistakes in this opening
+                </button>
+              )}
+              {drillLink}
+            </div>
+            <p className="diagram-caption">
+              {mistakes.length} {mistakes.length === 1 ? 'position' : 'positions'} where you left the
+              book
+            </p>
+            {!MISTAKES_DRILL_READY && (
+              <p id={noteId} className="font-serif text-[13px] leading-normal text-ink-3">
+                Not yet available — the drill can't be scoped to specific positions yet. Drill the
+                opening itself in the meantime.
+              </p>
+            )}
+          </div>
+        )}
+
+        <ul id={listId} className="mt-2">
+          {shown.map((m) => (
+            <GameRow key={m.game.id} game={m.game} match={m} />
+          ))}
+        </ul>
+
+        {mine.length > GAMES_PREVIEW && (
+          <button
+            type="button"
+            onClick={() => setShowAll((v) => !v)}
+            aria-expanded={showAll}
+            aria-controls={listId}
+            className="btn-quiet mt-2 !px-2.5"
+          >
+            {showAll ? 'Show fewer' : `Show all ${mine.length}`}
+          </button>
+        )}
+      </>
+    )
+  }
+
+  return (
+    <section className="min-w-0 border-t border-rule-2 pt-4">
+      <SectionTitle hint="Your imported games that reached this opening, and the move where each one left the book.">
+        Your games in this opening
+      </SectionTitle>
+      {body}
+    </section>
+  )
+}
+
+/* ------------------------------------------------------------- a game row */
+
+const RESULT_WORD: Record<GameRecord['userResult'], string> = { win: 'Won', loss: 'Lost', draw: 'Drew' }
+const RESULT_TONE = { win: 'good', loss: 'bad', draw: 'neutral' } as const
+
+/** "7" for a White move, "7..." for a Black one; `ply` is 0-based. */
+const moveNumber = (ply: number) => `${Math.floor(ply / 2) + 1}${ply % 2 === 0 ? '' : '...'}`
+/** "6...Nf6" / "7.Be3" */
+const moveLabel = (ply: number, san: string) =>
+  `${Math.floor(ply / 2) + 1}${ply % 2 === 0 ? '.' : '...'}${san}`
+
+const fmtGameDate = (ts: number) => {
+  const d = new Date(ts)
+  const sameYear = d.getFullYear() === new Date().getFullYear()
+  return d.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  })
+}
+
+/** "Be3", "Be3 or Be2", "Be3, Be2, or Nc3" — at most three, set in moss. */
+const BookMoves = ({ moves }: { moves: string[] }) => {
+  const list = moves.slice(0, 3)
+  return (
+    <>
+      {list.map((san, i) => (
+        <span key={san}>
+          {i > 0 && (list.length > 2 ? (i === list.length - 1 ? ', or ' : ', ') : ' or ')}
+          <span className="notation font-semibold !text-moss">{san}</span>
+        </span>
+      ))}
+    </>
+  )
+}
+
+/**
+ * One of your games as a printed diagram with a caption, then who, result,
+ * date and color, then where it left the book. The board is the position
+ * before the move that left the book; with no deviation it is the last book
+ * position, or the last recorded position when the game matched no opening.
+ *
+ * Shared with the Insights page so both lists read the same.
+ */
+export function GameRow({
+  game,
+  match,
+  showOpening = false,
+  links,
+}: {
+  game: GameRecord
+  match: MatchedGame | null
+  /** add the opening's name to the meta line (for mixed lists) */
+  showOpening?: boolean
+  /** extra links set before the game link */
+  links?: ReactNode
+}) {
+  const deviation = match?.deviation ?? null
+  const plies = deviation
+    ? deviation.bookPrefix.length
+    : match
+      ? match.matchedPlies
+      : game.moves.length
+  const fen = deviation ? deviation.fen : fenAtPly(game.moves, plies)
+  const lastSan = deviation ? deviation.bookPrefix[plies - 1] : game.moves[plies - 1]
+  const caption = plies > 0 && lastSan ? `after ${moveLabel(plies - 1, lastSan)}` : 'starting position'
+  const opponent = (game.userColor === 'white' ? game.black : game.white) || 'unknown'
+  const side = game.userColor === 'white' ? 'as White' : 'as Black'
+  const openingName = match ? match.opening.name : game.openingName || game.eco || 'unclassified'
+
+  return (
+    <li className="flex gap-3 border-b border-rule py-4 sm:gap-5">
+      <figure className="m-0 flex w-[64px] shrink-0 flex-col items-center sm:w-[76px]">
+        <BoardPreview fen={fen} orientation={game.userColor} size="xs" />
+        <figcaption className="diagram-caption mt-1 text-center !text-[11.5px] !leading-tight break-words">
+          {caption}
+        </figcaption>
+      </figure>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+          <span className="min-w-0 font-serif text-[15px] break-words text-ink">against {opponent}</span>
+          <Badge tone={RESULT_TONE[game.userResult]} className={game.userResult === 'draw' ? '!text-ink-3' : ''}>
+            {RESULT_WORD[game.userResult]}
+          </Badge>
+        </div>
+        <p className="diagram-caption mt-0.5 break-words">
+          {fmtGameDate(game.playedAt)}, {side}
+          {showOpening ? `, ${openingName}` : ''}
+        </p>
+
+        <p className="mt-1.5 font-serif text-[14px] leading-[1.6] break-words text-ink-2">
+          {deviation ? (
+            <>
+              left book on move {moveNumber(deviation.bookPrefix.length)} — played{' '}
+              <span className="notation font-semibold !text-clay">{deviation.playedSan}</span>, book has{' '}
+              <BookMoves moves={deviation.bookSan} />
+            </>
+          ) : match ? (
+            <span className="text-ink-3">stayed in book</span>
+          ) : (
+            <span className="text-ink-3">not in your repertoire</span>
+          )}
+        </p>
+
+        <p className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
+          {links}
+          {game.url && (
+            <a
+              href={game.url}
+              target="_blank"
+              rel="noreferrer"
+              className="font-sans text-[12.5px] text-forest underline underline-offset-4"
+            >
+              {game.source === 'lichess' ? 'lichess' : 'chess.com'}
+              <span className="sr-only">
+                : your game against {opponent}, {fmtGameDate(game.playedAt)} (opens in a new tab)
+              </span>
+            </a>
+          )}
+        </p>
+      </div>
+    </li>
   )
 }

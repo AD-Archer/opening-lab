@@ -8,6 +8,10 @@ import type {
   DemandReport,
   OpeningRequest,
   PasskeyInfo,
+  RequestBulkAction,
+  RequestBulkResult,
+  RequestEcoBulkResult,
+  RequestGroup,
   StreakSnapshot,
   TrainingSuggestion,
   User,
@@ -100,6 +104,18 @@ export const api = {
   recordTraining: (body: { openingId: string; mode: string }) =>
     post<{ ok: true }>('/stats/training', body),
 
+  /* ------------------------------------------------------------- starred */
+  /** The practice queue: starred opening ids, newest first. */
+  getStarred: () => req<{ openingIds: string[] }>('/starred'),
+  /** Star one opening. Idempotent; safe to fire optimistically. */
+  starOpening: (openingId: string) =>
+    put<{ starred: true }>(`/starred/${encodeURIComponent(openingId)}`, {}),
+  /** Unstar one opening. Idempotent; safe to fire optimistically. */
+  unstarOpening: (openingId: string) =>
+    req<{ starred: false }>(`/starred/${encodeURIComponent(openingId)}`, { method: 'DELETE' }),
+  /** Replace the whole queue in one call — bulk edits and a future reorder. */
+  putStarred: (openingIds: string[]) => put<{ openingIds: string[] }>('/starred', { openingIds }),
+
   /* --------------------------------------------------------------- games */
   getGames: (limit = 200) => req<GameRecord[]>(`/games?limit=${limit}`),
   sync: (body: { source: 'chess.com' | 'lichess'; username: string; months?: number }) =>
@@ -139,6 +155,14 @@ export const api = {
       `/requests/demand/${encodeURIComponent(eco)}/accept`,
       adminNote === undefined ? {} : { adminNote },
     ),
+  /** Grouped triage queue: pending + accepted requests, one row per opening. */
+  requestGroups: () => req<{ groups: RequestGroup[] }>('/requests/groups'),
+  /** Act on many requests by id, in one transaction. */
+  bulkRequests: (body: { ids: number[]; action: RequestBulkAction; adminNote?: string }) =>
+    req<RequestBulkResult>('/requests/bulk', { method: 'PATCH', body: JSON.stringify(body) }),
+  /** Act on every request for one ECO — the "three people asked for this" case. */
+  bulkRequestsByEco: (body: { eco: string; action: RequestBulkAction; adminNote?: string; onlyPending?: boolean }) =>
+    req<RequestEcoBulkResult>('/requests/by-eco', { method: 'PATCH', body: JSON.stringify(body) }),
 
   /* ------------------------------------------------------------- streaks */
   /** The cheap poll: current/longest run, today's count, goal, 30-day grid. */

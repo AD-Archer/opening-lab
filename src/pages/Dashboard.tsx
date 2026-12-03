@@ -1,15 +1,22 @@
 // The home page, set as the front page of a chess bulletin: a diagram, the
 // name of the opening it belongs to, one sentence saying why this one, and the
-// single action the page exists for — Start.
+// action the page exists for — open the opening, read it, then drill it.
 //
-// Everything else (due count, the figures, the fortnight's activity, the rest
-// of the repertoire, the import prompt) sits below the fold, subordinate.
+// The primary action is deliberately *not* the drill. A card is a question about
+// a position, and a position means nothing until the plan behind it has been
+// read once; landing someone in a timed queue the first time they meet an
+// opening teaches them to guess. So the button opens the study page, and the
+// drill sits underneath it as the secondary, for people who already know the
+// line.
+//
+// Everything else (due today, what you're working on, where you're losing
+// games, how you're doing) sits below the fold, subordinate.
 //
 // What to train comes from /api/stats/suggestion: where you left off, the
-// biggest queue, a gap your own games revealed, or a starter. If the API is
-// unreachable (not signed in yet, server down) the same decision is made
-// locally from the store's cards, so the board is never blank and never an
-// error state.
+// starred queue, the biggest queue, a gap your own games revealed, or a
+// starter. If the API is unreachable (not signed in yet, server down) the same
+// decision is made locally from the store's cards, so the board is never blank
+// and never an error state.
 //
 // A brand-new visitor still gets the three-step printed instruction sheet in
 // place of the bulletin (what a card is / how a rep works / pick a first
@@ -22,10 +29,12 @@ import { useApp } from '../App'
 import { OPENINGS, cardsForOpening, getOpening, getTree } from '../lib/store'
 import { DAY, humanInterval, isMature } from '../lib/srs'
 import { api } from '../lib/api'
+import { matchAllGames, record, type MatchedGame } from '../lib/match'
 import { useAuth } from '../lib/auth-context'
-import type { CardState, Opening, RepStats } from '../lib/types'
+import type { CardState, GameRecord, Opening, RepStats } from '../lib/types'
 import type { StreakDay, StreakSnapshot, TrainingSuggestion } from '../lib/auth-types'
 import { Board } from '../components/Board'
+import { BoardPreview, positionFor } from '../components/BoardPreview'
 import { EmptyState, Progress, Spinner } from '../components/ui'
 
 type StatsResponse = RepStats & {
@@ -175,8 +184,19 @@ function diagramCaption(position: HeroPosition): string {
 
 /* --------------------------------------------------------- what to train */
 
-/** The same decision the server makes, made from the cards we already have. */
-function localSuggestion(cards: CardState[]): TrainingSuggestion {
+/**
+ * The same decision the server makes, made from the cards we already have.
+ *
+ * `starred` is the practice queue, in the order the reader built it. It ranks
+ * first, above both the biggest queue and the line last trained, for the same
+ * reason it does server-side: an opening someone pinned is one they have
+ * already chosen. A starred opening with nothing due does not qualify — the
+ * queue decides *which* due opening wins, it does not invent work.
+ *
+ * Server first, this second: the order of the two must agree, or the bulletin
+ * changes its mind the moment the network blinks.
+ */
+function localSuggestion(cards: CardState[], starred: string[] = []): TrainingSuggestion {
   const now = Date.now()
   const per = new Map<string, { due: number; last: number }>()
   for (const c of cards) {
@@ -184,6 +204,22 @@ function localSuggestion(cards: CardState[]): TrainingSuggestion {
     if (c.dueAt <= now) cur.due += 1
     if (c.lastReviewedAt) cur.last = Math.max(cur.last, c.lastReviewedAt)
     per.set(c.openingId, cur)
+  }
+
+  // Most due *within* the queue, then alphabetical — the server's tie-break.
+  // Queue order would answer a different question ("what did I star first?").
+  const pinned = [...starred]
+    .map((id) => ({ id, due: per.get(id)?.due ?? 0 }))
+    .filter((c) => c.due > 0)
+    .sort((a, b) => b.due - a.due || a.id.localeCompare(b.id))[0]
+  if (pinned) {
+    return {
+      openingId: pinned.id,
+      reason: 'starred',
+      why: `You starred this one, and ${pinned.due} position${pinned.due === 1 ? ' is' : 's are'} due here.`,
+      lastTrainedAt: per.get(pinned.id)?.last || null,
+      dueCount: pinned.due,
+    }
   }
 
   const ranked = [...per.entries()].sort((a, b) => b[1].due - a[1].due)
@@ -199,6 +235,9 @@ function localSuggestion(cards: CardState[]): TrainingSuggestion {
     }
   }
 
+  // Nothing due anywhere: keep the last line warm, exactly like the server's
+  // step 5. The task asked for the drill/last-trained marker to survive the
+  // primary button moving to the study page; this is where it falls back to.
   const trained = [...per.entries()]
     .filter(([, v]) => v.last > 0)
     .sort((a, b) => b[1].last - a[1].last)[0]
@@ -241,7 +280,27 @@ const REASON_LABEL: Record<TrainingSuggestion['reason'], string> = {
   'last-trained': 'Where you left off',
   'weakest-from-games': 'The gap in your games',
   'most-due': 'The longest queue',
+  starred: 'From your queue',
   starter: 'Something new',
+}
+
+/** One opening in your own games that you have no prep for. */
+interface LossRow {
+  opening: Opening
+  /** position where you left your repertoire, or the opening's first position */
+  fen: string
+  /** the move you actually played there, when the game left the book */
+  playedSan: string | null
+  wins: number
+  losses: number
+  draws: number
+  total: number
+}
+
+/** What the games say, and why there may be nothing to show. */
+interface LossDigest {
+  rows: LossRow[]
+  deviations: number
 }
 
 /* -------------------------------------------------------------------- page */
@@ -256,7 +315,15 @@ export default function Dashboard() {
   const [apiError, setApiError] = useState<string | null>(null)
   const [serverSuggestion, setServerSuggestion] = useState<TrainingSuggestion | null>(null)
   const [suggestionOffline, setSuggestionOffline] = useState(false)
-  const [games, setGames] = useState<number | null>(null)
+  // The imported games themselves, not just a count: the losses section needs
+  // every game to ask matchAllGames where each one left the book. One fetch
+  // serves both the import prompt and that section.
+  const [games, setGames] = useState<GameRecord[] | null>(null)
+  const [gamesFailed, setGamesFailed] = useState(false)
+  // The practice queue, in the order the reader starred it. Held here rather
+  // than in the store because only this page and the library read it, and the
+  // library fetches its own copy on mount.
+  const [starredIds, setStarredIds] = useState<string[]>([])
   // The streak block has its own source: /stats/streak is cheap and it is the
   // one thing on this page worth re-reading after a session.
   const [streakData, setStreakData] = useState<StreakSnapshot | null>(null)
@@ -266,7 +333,7 @@ export default function Dashboard() {
   const [introStep, setIntroStep] = useState(0)
   const [reopened, setReopened] = useState(false)
 
-  const local = useMemo(() => localSuggestion(cards), [cards])
+  const local = useMemo(() => localSuggestion(cards, starredIds), [cards, starredIds])
   const suggestion = serverSuggestion ?? local
 
   useEffect(() => {
@@ -340,17 +407,49 @@ export default function Dashboard() {
     }
   }, [authLoading, user])
 
-  // How many real games we have, for the import prompt.
+  // The queue. Signed out there is nothing to ask for, and an empty list is the
+  // honest answer: the invitation in its place says how to fill it.
   useEffect(() => {
-    if (authLoading || !user) return
+    if (authLoading || !user) {
+      setStarredIds([])
+      return
+    }
     let alive = true
     api
-      .getGames(1)
-      .then((g) => {
-        if (alive) setGames(g.length)
+      .getStarred()
+      .then((res) => {
+        if (alive) setStarredIds(res.openingIds)
       })
       .catch(() => {
-        if (alive) setGames(null)
+        /* the queue section simply does not render; the hero still works */
+      })
+    return () => {
+      alive = false
+    }
+  }, [authLoading, user, ready])
+
+  // Your games. One read, 200 rows: the material for the losses section below,
+  // where each one is matched against the repertoire to find where you leave the
+  // book. If it fails we hide that section rather than print an error on the
+  // front page.
+  useEffect(() => {
+    if (authLoading || !user) {
+      setGames(null)
+      setGamesFailed(false)
+      return
+    }
+    let alive = true
+    api
+      .getGames(200)
+      .then((g) => {
+        if (!alive) return
+        setGames(g)
+        setGamesFailed(false)
+      })
+      .catch(() => {
+        if (!alive) return
+        setGames(null)
+        setGamesFailed(true)
       })
     return () => {
       alive = false
@@ -426,6 +525,75 @@ export default function Dashboard() {
     [perOpening, opening?.id],
   )
 
+  /**
+   * One FEN per opening, computed once. The continue-learning rows and the
+   * queue rows both read from this map, so no board re-replays a line while
+   * the list is filtered or re-sorted.
+   */
+  const previews = useMemo(() => {
+    const map = new Map<string, string>()
+    const want = new Set<string>([...continueList.map((x) => x.opening.id), ...starredIds])
+    for (const row of perOpening) {
+      if (!want.has(row.opening.id)) continue
+      map.set(row.opening.id, positionFor(row.opening))
+    }
+    return map
+  }, [continueList, starredIds, perOpening])
+
+  /**
+   * Where you are losing games.
+   *
+   * The join is matchAllGames over your own imports, grouped per opening, and
+   * then filtered to the openings you have *no prep* for — no card in the
+   * repertoire has ever been answered. Those are the ones actually costing
+   * games, and they are also the ones where a diagram is worth more than a
+   * number, so each row carries the position where you left the book.
+   */
+  const losses = useMemo<LossDigest>(() => {
+    if (!games || games.length === 0) return { rows: [], deviations: 0 }
+    const { matched } = matchAllGames(games)
+    const byOpening = new Map<string, MatchedGame[]>()
+    for (const m of matched) {
+      const list = byOpening.get(m.opening.id)
+      if (list) list.push(m)
+      else byOpening.set(m.opening.id, [m])
+    }
+    const prepared = new Set(
+      cards.filter((c) => c.reps > 0).map((c) => c.openingId),
+    )
+    const rows: LossRow[] = []
+    for (const [id, list] of byOpening) {
+      const o = getOpening(id)
+      if (!o || prepared.has(id)) continue
+      const tally = record(list)
+      if (tally.losses === 0) continue
+      // The most recent game where you actually left the book: that position,
+      // not the start of the opening, is the one worth looking at.
+      const left = list
+        .filter((m) => m.deviation)
+        .sort((a, b) => b.game.playedAt - a.game.playedAt)[0]
+      rows.push({
+        opening: o,
+        fen: left?.deviation?.fen ?? positionFor(o),
+        playedSan: left?.deviation?.playedSan ?? null,
+        wins: tally.wins,
+        losses: tally.losses,
+        draws: tally.draws,
+        total: tally.total,
+      })
+    }
+    return {
+      rows: rows
+        .sort(
+          (a, b) =>
+            b.losses - b.wins - (a.losses - a.wins) || b.losses - a.losses || b.total - a.total,
+        )
+        .slice(0, 4),
+      /** games whose move at the divergence was not in your repertoire */
+      deviations: matched.filter((m) => m.deviation).length,
+    }
+  }, [games, cards])
+
   const series = useMemo(() => buildSeries(stats?.history, cards), [stats, cards])
   const maxReviews = useMemo(() => Math.max(0, ...series.map((d) => d.reviews)), [series])
 
@@ -498,11 +666,30 @@ export default function Dashboard() {
     setReopened(true)
   }
 
-  /** The one action on the page: remember the pick, then go and drill it. */
-  const start = (openingId: string) => {
+  /**
+   * Remember the pick. This is the only writer of `training_state`, which
+   * /api/stats/suggestion reads back as `last-trained` — the "where you left off"
+   * line, and the reason an opening you were mid-way through keeps its place.
+   *
+   * It fires on the *study* page too, not only on the drill. Reading an opening
+   * you have already started is resuming it; the marker is "this is what I am
+   * working on", not "I answered a card". Reviews are what record practice.
+   */
+  const remember = (openingId: string) => {
     void api.recordTraining({ openingId, mode: 'guided' }).catch(() => {
-      /* fire and forget: the drill itself works without the marker */
+      /* fire and forget: both pages work without the marker */
     })
+  }
+
+  /** The primary action: read about the opening before drilling it. */
+  const open = (openingId: string) => {
+    remember(openingId)
+    navigate(`/opening/${openingId}`)
+  }
+
+  /** The secondary action: straight into the queue. */
+  const drill = (openingId: string) => {
+    remember(openingId)
     navigate(`/drill/${openingId}`)
   }
 
@@ -566,6 +753,27 @@ export default function Dashboard() {
             </div>
 
             <div className="flex min-w-0 flex-col gap-3 md:border-l md:border-rule md:pl-10">
+              {/* The compact streak marker, in the header where it is always
+                  visible without scrolling. One short phrase, no badge. */}
+              {user && (
+                <p className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 font-sans text-[11.5px] text-ink-3">
+                  <span className="tabular-nums">
+                    <span className={streak > 0 ? 'text-forest' : 'text-ink-3'}>■</span>{' '}
+                    {streak > 0 ? `${streak} day${streak === 1 ? '' : 's'} running` : 'No run yet'}
+                  </span>
+                  <span aria-hidden="true" className="text-rule-2">
+                    |
+                  </span>
+                  <span className="tabular-nums">
+                    {todayCount}/{dailyGoal} today
+                  </span>
+                  {goalMet && <span className="text-moss italic">goal met</span>}
+                  {!goalMet && streakAtRisk && todayCount === 0 && (
+                    <span className="text-forest italic">not yet today</span>
+                  )}
+                </p>
+              )}
+
               <p className="font-serif text-[13px] leading-snug text-ink-3 italic">
                 {REASON_LABEL[suggestion.reason] ?? REASON_LABEL.starter}
               </p>
@@ -583,19 +791,31 @@ export default function Dashboard() {
                 {suggestion.why}
               </p>
 
+              {/* One primary action, then a clearly subordinate second one.
+                  The pair is a small ruled block, not two buttons of equal
+                  weight: the study page is the recommendation, the drill is a
+                  shortcut for people who already know this line. */}
               <div className="mt-1 flex flex-col gap-2">
                 <button
                   type="button"
-                  onClick={() => start(opening.id)}
+                  onClick={() => open(opening.id)}
                   className="btn-primary w-full !min-h-14 px-6 font-sans !text-[15px] md:w-auto md:self-start md:!min-h-12 md:px-9"
                 >
-                  Start training
+                  Read up and drill
                 </button>
                 <p className="diagram-caption">
                   {heroQueue > 0
-                    ? `Guided, no clock. ${heroQueue} position${heroQueue === 1 ? '' : 's'} waiting in this opening.`
-                    : 'Guided, no clock. Nothing due here, but a re-drill keeps it sharp.'}
+                    ? `The plan, the main line, then ${heroQueue} position${heroQueue === 1 ? '' : 's'} waiting in this opening.`
+                    : 'The plan and the main line. Nothing due here, but a re-drill keeps it sharp.'}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => drill(opening.id)}
+                  data-drill-for={opening.id}
+                  className="mt-0.5 cursor-pointer self-start font-sans text-[12.5px] text-ink-2 underline underline-offset-2 hover:text-forest"
+                >
+                  Skip the notes, drill {opening.name} now
+                </button>
               </div>
 
               <p className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 font-sans text-[12px]">
@@ -634,6 +854,191 @@ export default function Dashboard() {
                 {dueCount > 0 ? 'Review everything due' : 'Practice anyway'}
               </Link>
             </div>
+          </section>
+
+          {/* ------------------------------------- what you're working on */}
+          <section className="border-t border-rule-2 pt-5" data-section="working">
+            <div className="flex flex-wrap items-baseline gap-x-4">
+              <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">
+                What you&apos;re working on
+              </h2>
+              <Link
+                to="/library"
+                className="ml-auto font-sans text-[12.5px] text-ink-3 underline underline-offset-2 hover:text-ink"
+              >
+                Browse every opening
+              </Link>
+            </div>
+
+            {/* The queue first: it is the list the reader wrote themselves.
+                Compact boards (xs) keep it a ruled list, not a card grid. */}
+            <YourQueue
+              ids={starredIds}
+              heroId={opening.id}
+              per={perOpening}
+              previews={previews}
+              onVisit={remember}
+            />
+
+            <h3 className="mt-5 font-serif text-[16px] leading-tight font-[550] text-ink">
+              Continue learning
+            </h3>
+            <p className="diagram-caption mt-0.5">
+              The openings you touched most recently, and the ones still furthest from settled.
+            </p>
+
+            <ul className="mt-1" data-section="continue">
+              {continueList.map(({ opening: o, due, mastery, total }) => (
+                <li key={o.id} className="border-b border-rule py-3">
+                  <div className="flex items-start gap-3 sm:gap-4">
+                    <BoardPreview
+                      fen={previews.get(o.id) ?? positionFor(o)}
+                      orientation={o.side}
+                      size="sm"
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                        <Link
+                          to={`/opening/${o.id}`}
+                          onClick={() => remember(o.id)}
+                          className="min-w-0 font-serif text-[16px] font-medium text-ink hover:text-forest"
+                        >
+                          {o.name}
+                        </Link>
+                        <span className="font-sans text-[12px] text-ink-3">
+                          {o.eco}, {sideWord(o.side)}
+                        </span>
+                        <span
+                          className={`ml-auto font-serif text-[13px] tabular-nums ${
+                            due > 0 ? 'text-forest' : 'text-ink-3'
+                          }`}
+                        >
+                          {dueLabel(due, total)}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center gap-3">
+                        <div className="w-20 shrink-0">
+                          <Progress value={mastery} />
+                        </div>
+                        <span className="font-serif text-[12.5px] text-ink-2 tabular-nums">
+                          {mastery}% mature
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => drill(o.id)}
+                          className="ml-auto shrink-0 cursor-pointer font-sans text-[12.5px] text-ink-2 underline underline-offset-2 hover:text-forest"
+                        >
+                          Drill
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+
+            <p className="mt-3 font-serif text-[13.5px] text-ink-3">
+              Playing something that is not here?{' '}
+              <Link to="/requests" className="text-forest underline underline-offset-2">
+                Request an opening
+              </Link>
+              .
+            </p>
+          </section>
+
+          {/* ---------------------------------------- where you are losing */}
+          {!gamesFailed && games !== null && (
+            <section className="border-t border-rule-2 pt-5" data-section="losses">
+              <div className="flex flex-wrap items-baseline gap-x-4">
+                <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">
+                  Where you&apos;re losing games
+                </h2>
+                {losses.rows.length > 0 && (
+                  <p className="diagram-caption">
+                    From {games.length === 200 ? 'your most recent' : `your last ${games.length}`}{' '}
+                    imported game{games.length === 1 ? '' : 's'}: openings you play and have not
+                    studied.
+                  </p>
+                )}
+              </div>
+
+              {games.length === 0 ? (
+                <p className="mt-2 font-serif text-[13.5px] leading-[1.55] text-ink-3 italic">
+                  Import your games from chess.com or lichess and this line becomes the openings
+                  that are actually costing you.{' '}
+                  <Link to="/insights" className="text-forest underline underline-offset-2 not-italic">
+                    Import games
+                  </Link>
+                </p>
+              ) : losses.rows.length === 0 ? (
+                losses.deviations === 0 ? (
+                  <p className="mt-2 font-serif text-[13.5px] leading-[1.55] text-ink-3 italic">
+                    You&apos;re staying in book. Nothing to fix here yet.
+                  </p>
+                ) : (
+                  <p className="mt-2 font-serif text-[13.5px] leading-[1.55] text-ink-3 italic">
+                    {losses.deviations} of your imported games leave the book, but none of those
+                    openings is costing you games right now. Nothing to fix here yet.
+                  </p>
+                )
+              ) : (
+                <ul className="mt-1" data-section="losses-list">
+                  {losses.rows.map((row) => (
+                    <li key={row.opening.id} className="border-b border-rule py-3">
+                      <div className="flex items-start gap-3 sm:gap-4">
+                        <BoardPreview
+                          fen={row.fen}
+                          orientation={row.opening.side}
+                          size="sm"
+                          className="mt-0.5"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                            <Link
+                              to={`/opening/${row.opening.id}`}
+                              onClick={() => remember(row.opening.id)}
+                              className="min-w-0 font-serif text-[16px] font-medium text-ink hover:text-forest"
+                            >
+                              {row.opening.name}
+                            </Link>
+                            <span className="font-sans text-[12px] text-ink-3">
+                              {row.opening.eco}, {sideWord(row.opening.side)}
+                            </span>
+                            <span className="ml-auto font-serif text-[13px] text-ink-2 tabular-nums">
+                              {row.total} game{row.total === 1 ? '' : 's'} · {row.wins}W {row.losses}L
+                              {row.draws ? ` ${row.draws}D` : ''}
+                            </span>
+                          </div>
+                          <p className="diagram-caption mt-1">
+                            {row.playedSan
+                              ? `You left the repertoire with ${row.playedSan} in this position.`
+                              : 'Your games reach this opening; the repertoire does not.'}
+                          </p>
+                          <Link
+                            to={`/opening/${row.opening.id}`}
+                            onClick={() => remember(row.opening.id)}
+                            className="mt-1.5 inline-block font-sans text-[12.5px] text-forest underline underline-offset-2"
+                          >
+                            Learn what to play here
+                          </Link>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+
+          {/* ------------------------------------------ how you're doing */}
+          <section className="border-t border-rule-2 pt-5" data-section="progress">
+            <div className="flex flex-wrap items-baseline gap-x-4">
+              <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">
+                How you&apos;re doing
+              </h2>
+              <p className="diagram-caption">Your training log, kept by the scheduler.</p>
+            </div>
 
             <StreakLedger
               streak={streak}
@@ -655,183 +1060,112 @@ export default function Dashboard() {
                 setStats((prev) => (prev ? { ...prev, goal: res.goal } : prev))
               }}
             />
-          </section>
 
-          {/* -------------------------------------------------- activity */}
-          <section className="border-t border-rule-2 pt-5">
-            <div className="flex flex-wrap items-baseline gap-x-4">
-              <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">
-                The last two weeks
-              </h2>
-              <p className="diagram-caption">
-                {loading
-                  ? 'Loading history…'
-                  : `Peak ${maxReviews} review${maxReviews === 1 ? '' : 's'} in a day.`}
-              </p>
-            </div>
+            {/* The last two weeks, folded away. The thirty-day grid above
+                already answers "am I practicing"; this is the same data at a
+                finer grain, so it opens on demand instead of pushing the page
+                another screen down. */}
+            <details className="mt-4 border-t border-rule pt-3">
+              <summary className="flex cursor-pointer flex-wrap items-baseline gap-x-4 gap-y-1 [&::-webkit-details-marker]:hidden [&::marker]:hidden">
+                <span className="font-serif text-[15px] leading-tight font-medium text-ink">
+                  The last two weeks, day by day
+                </span>
+                <span className="diagram-caption">
+                  {loading
+                    ? 'Loading history…'
+                    : `Peak ${maxReviews} review${maxReviews === 1 ? '' : 's'} in a day.`}
+                </span>
+                <span className="ml-auto font-sans text-[12px] text-ink-3 underline underline-offset-2 [details[open]_&]:hidden">
+                  Show
+                </span>
+                <span className="ml-auto hidden font-sans text-[12px] text-ink-3 underline underline-offset-2 [details[open]_&]:inline">
+                  Hide
+                </span>
+              </summary>
 
-            {loading ? (
-              <div className="mt-3 flex h-16 items-center gap-2 font-serif text-[13px] text-ink-3">
-                <Spinner /> Loading history…
-              </div>
-            ) : (
-              <div className="relative mt-3 max-w-[420px]">
-                <div
-                  className="flex h-16 items-end border-b border-rule-2"
-                  role="img"
-                  aria-label={`Review activity for the last 14 days, peak ${maxReviews} reviews`}
-                >
-                  {series.map((d, i) => {
-                    const peak =
-                      maxReviews > 0 &&
-                      d.reviews === maxReviews &&
-                      !series.slice(0, i).some((x) => x.reviews === maxReviews)
-                    const today = i === series.length - 1
-                    const pct = maxReviews === 0 ? 0 : (d.reviews / maxReviews) * 100
-                    return (
-                      <div
-                        key={d.key}
-                        title={`${d.label}: ${d.reviews} review${d.reviews === 1 ? '' : 's'}${
-                          d.reviews ? `, ${Math.round((d.correct / d.reviews) * 100)}% correct` : ''
-                        }`}
-                        className="relative flex flex-1 items-end justify-center border-l border-rule"
-                        style={{ height: '100%' }}
-                      >
-                        {peak && (
-                          <span
-                            className="absolute left-1 font-sans text-[10px] leading-none text-ink-4 tabular-nums"
-                            style={{ bottom: `calc(${Math.max(8, pct)}% + 2px)` }}
-                          >
-                            {d.reviews}
-                          </span>
-                        )}
+              {loading ? (
+                <div className="mt-3 flex h-16 items-center gap-2 font-serif text-[13px] text-ink-3">
+                  <Spinner /> Loading history…
+                </div>
+              ) : (
+                <div className="relative mt-3 max-w-[420px]">
+                  <div
+                    className="flex h-16 items-end border-b border-rule-2"
+                    role="img"
+                    aria-label={`Review activity for the last 14 days, peak ${maxReviews} reviews`}
+                  >
+                    {series.map((d, i) => {
+                      const peak =
+                        maxReviews > 0 &&
+                        d.reviews === maxReviews &&
+                        !series.slice(0, i).some((x) => x.reviews === maxReviews)
+                      const today = i === series.length - 1
+                      const pct = maxReviews === 0 ? 0 : (d.reviews / maxReviews) * 100
+                      return (
                         <div
-                          className={`w-[3px] ${
-                            d.reviews ? (today ? 'bg-forest' : 'bg-ink-4/30') : 'bg-rule'
+                          key={d.key}
+                          title={`${d.label}: ${d.reviews} review${d.reviews === 1 ? '' : 's'}${
+                            d.reviews
+                              ? `, ${Math.round((d.correct / d.reviews) * 100)}% correct`
+                              : ''
                           }`}
-                          style={{ height: d.reviews ? `${Math.max(8, pct)}%` : '3px' }}
-                        />
-                      </div>
-                    )
-                  })}
+                          className="relative flex flex-1 items-end justify-center border-l border-rule"
+                          style={{ height: '100%' }}
+                        >
+                          {peak && (
+                            <span
+                              className="absolute left-1 font-sans text-[10px] leading-none text-ink-4 tabular-nums"
+                              style={{ bottom: `calc(${Math.max(8, pct)}% + 2px)` }}
+                            >
+                              {d.reviews}
+                            </span>
+                          )}
+                          <div
+                            className={`w-[3px] ${
+                              d.reviews ? (today ? 'bg-forest' : 'bg-ink-4/30') : 'bg-rule'
+                            }`}
+                            style={{ height: d.reviews ? `${Math.max(8, pct)}%` : '3px' }}
+                          />
+                        </div>
+                      )
+                    })}
+                  </div>
+                  <div className="mt-1.5 flex">
+                    {series.map((d, i) => (
+                      <span
+                        key={d.key}
+                        className={`flex-1 text-center font-sans text-[10.5px] ${
+                          i === series.length - 1 ? 'text-ink-2' : 'text-ink-4'
+                        }`}
+                      >
+                        {d.label}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-                <div className="mt-1.5 flex">
-                  {series.map((d, i) => (
-                    <span
-                      key={d.key}
-                      className={`flex-1 text-center font-sans text-[10.5px] ${
-                        i === series.length - 1 ? 'text-ink-2' : 'text-ink-4'
-                      }`}
-                    >
-                      {d.label}
-                    </span>
-                  ))}
-                </div>
+              )}
+
+              <p className="diagram-caption mt-3">
+                {apiError
+                  ? 'History unavailable: the API is offline, progress is still saved locally.'
+                  : 'Small, daily reps beat one long session. Aim for the due count.'}
+              </p>
+            </details>
+          </section>
+
+          {/* ------------------------------------------------- first time */}
+          {neverReviewed && (
+            <section className="border-t border-rule-2 pt-5">
+              <div className="flex max-w-[62ch] flex-col items-start gap-2">
+                <h3 className="font-serif text-[18px] font-medium text-ink">First time here?</h3>
+                <p className="font-serif text-[14.5px] leading-[1.6] text-ink-2">
+                  Every position where it&apos;s your move is a flashcard. Start with one opening
+                  and drill it for two minutes. The scheduler takes it from there.
+                </p>
+                <Link to="/library" className="btn-ghost mt-1">
+                  Pick an opening
+                </Link>
               </div>
-            )}
-
-            <p className="diagram-caption mt-3">
-              {apiError
-                ? 'History unavailable: the API is offline, progress is still saved locally.'
-                : 'Small, daily reps beat one long session. Aim for the due count.'}
-            </p>
-          </section>
-
-          {/* --------------------------------------------- continue learning */}
-          <section className="border-t border-rule-2 pt-5">
-            <div className="flex flex-wrap items-baseline gap-x-4">
-              <h2 className="font-serif text-[20px] leading-[1.25] font-[550] text-ink">
-                Continue learning
-              </h2>
-              <Link
-                to="/library"
-                className="ml-auto font-sans text-[12.5px] text-ink-3 underline underline-offset-2 hover:text-ink"
-              >
-                Browse every opening
-              </Link>
-            </div>
-
-            <ul className="mt-2">
-              {continueList.map(({ opening: o, due, mastery, total }) => (
-                <li key={o.id} className="border-b border-rule py-3">
-                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <Link
-                      to={`/opening/${o.id}`}
-                      className="min-w-0 font-serif text-[16px] font-medium text-ink hover:text-forest"
-                    >
-                      {o.name}
-                    </Link>
-                    <span className="font-sans text-[12px] text-ink-3">
-                      {o.eco}, {sideWord(o.side)}
-                    </span>
-                    <span
-                      className={`ml-auto font-serif text-[13px] tabular-nums ${
-                        due > 0 ? 'text-forest' : 'text-ink-3'
-                      }`}
-                    >
-                      {dueLabel(due, total)}
-                    </span>
-                  </div>
-                  <div className="mt-2 flex items-center gap-3">
-                    <div className="w-20 shrink-0">
-                      <Progress value={mastery} />
-                    </div>
-                    <span className="font-serif text-[12.5px] text-ink-2 tabular-nums">
-                      {mastery}% mature
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => start(o.id)}
-                      className="ml-auto cursor-pointer font-sans text-[12.5px] text-ink-2 underline underline-offset-2 hover:text-forest"
-                    >
-                      Drill
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-
-            <p className="mt-3 font-serif text-[13.5px] text-ink-3">
-              Playing something that is not here?{' '}
-              <Link to="/requests" className="text-forest underline underline-offset-2">
-                Request an opening
-              </Link>
-              .
-            </p>
-          </section>
-
-          {/* ------------------------------------------------- your games */}
-          {(games === 0 || neverReviewed) && (
-            <section className="grid gap-x-10 gap-y-6 border-t border-rule-2 pt-5 md:grid-cols-2">
-              {games === 0 && (
-                <div className="flex flex-col items-start gap-2">
-                  <h3 className="font-serif text-[18px] font-medium text-ink">Find your real gaps</h3>
-                  <p className="font-serif text-[14.5px] leading-[1.6] text-ink-2">
-                    Pull your last six months of games from chess.com or lichess. We&apos;ll show
-                    which openings you actually play, and where you leave the book.
-                  </p>
-                  <Link to="/insights" className="btn-ghost mt-1">
-                    Import games
-                  </Link>
-                </div>
-              )}
-
-              {neverReviewed && (
-                <div
-                  className={`flex flex-col items-start gap-2 ${
-                    games === 0 ? 'border-t border-rule pt-5 md:border-t-0 md:pt-0' : ''
-                  } md:border-l md:border-rule md:pl-10`}
-                >
-                  <h3 className="font-serif text-[18px] font-medium text-ink">First time here?</h3>
-                  <p className="font-serif text-[14.5px] leading-[1.6] text-ink-2">
-                    Every position where it&apos;s your move is a flashcard. Start with one opening
-                    and drill it for two minutes. The scheduler takes it from there.
-                  </p>
-                  <Link to="/library" className="btn-ghost mt-1">
-                    Pick an opening
-                  </Link>
-                </div>
-              )}
             </section>
           )}
 
@@ -864,6 +1198,125 @@ export default function Dashboard() {
   )
 }
 
+/* -------------------------------------------------------------- your queue */
+
+interface QueueNode {
+  opening: Opening
+  total: number
+  due: number
+}
+
+/**
+ * The practice queue, printed as a short ruled list.
+ *
+ * It is its own block under "What you're working on", ahead of the
+ * continue-learning rows: the queue is the list the reader wrote themselves,
+ * not a second dashboard. Each row links to the study page for the same reason
+ * the primary button does.
+ *
+ * An empty queue is one italic line, not a panel. A brand-new account should
+ * never meet a box that says "you have nothing" — the invitation names the
+ * mechanism once and stops.
+ */
+function YourQueue({
+  ids,
+  heroId,
+  per,
+  previews,
+  onVisit,
+}: {
+  ids: string[]
+  heroId: string
+  per: QueueNode[]
+  /** fen per opening id, computed once by the page — never replayed here */
+  previews: Map<string, string>
+  /** Records the pick; navigation belongs to the link itself. */
+  onVisit: (openingId: string) => void
+}) {
+  // Keep the reader's order and drop ids the library no longer ships. The
+  // opening already shown above stays in the list but is marked "above", so the
+  // count under the heading is the number of stars the account actually has.
+  const known = ids
+    .map((id) => per.find((p) => p.opening.id === id))
+    .filter((row): row is QueueNode => !!row)
+
+  if (ids.length === 0) {
+    return (
+      <p className="mt-2 font-serif text-[13px] leading-[1.55] text-ink-3 italic">
+        Star openings in the{' '}
+        <Link to="/library" className="text-forest underline underline-offset-2 not-italic">
+          library
+        </Link>{' '}
+        and they become your practice queue.
+      </p>
+    )
+  }
+
+  return (
+    <div className="mt-2 border-t border-rule pt-3">
+      <div className="flex flex-wrap items-baseline gap-x-3">
+        <h3 className="font-sans text-[12px] font-medium text-ink-3">Your queue</h3>
+        <span className="font-serif text-[12px] text-ink-4 tabular-nums italic">
+          {known.length} starred
+        </span>
+        <Link
+          to="/library"
+          className="ml-auto font-sans text-[12px] text-ink-3 underline underline-offset-2 hover:text-forest"
+        >
+          Edit
+        </Link>
+      </div>
+
+      {known.length === 0 ? (
+        <p className="mt-1.5 font-serif text-[13px] leading-[1.55] text-ink-3 italic">
+          Those openings are not in this library build.
+        </p>
+      ) : (
+        <ul className="mt-1">
+          {known.map(({ opening, due, total }) => {
+            const isHero = opening.id === heroId
+            return (
+              <li key={opening.id} className="border-b border-rule last:border-b-0">
+                <div className="flex items-center gap-x-3 py-1.5">
+                  <BoardPreview
+                    fen={previews.get(opening.id) ?? positionFor(opening)}
+                    orientation={opening.side}
+                    size="xs"
+                  />
+                  <Link
+                    to={`/opening/${opening.id}`}
+                    onClick={() => onVisit(opening.id)}
+                    data-queue-for={opening.id}
+                    aria-current={isHero ? 'true' : undefined}
+                    className="min-w-0 flex-1 truncate font-serif text-[15px] text-ink hover:text-forest"
+                  >
+                    {opening.name}
+                  </Link>
+                  <span className="shrink-0 font-sans text-[11.5px] text-ink-4">
+                    {opening.eco}
+                  </span>
+                  {isHero && (
+                    <span className="shrink-0 font-serif text-[11.5px] text-ink-4 italic">
+                      above
+                    </span>
+                  )}
+                  <span
+                    className={`shrink-0 font-serif text-[12.5px] tabular-nums ${
+                      due > 0 ? 'text-forest' : 'text-ink-3'
+                    }`}
+                  >
+                    {dueLabel(due, total)}
+                  </span>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 /* ------------------------------------------------------------- the streak */
 
 /**
@@ -872,11 +1325,11 @@ export default function Dashboard() {
  *
  * Three rules governed every word and mark here.
  *
- * 1. It is a training log, not a game. Nothing is rewarded with colour, sound
+ * 1. It is a training log, not a game. Nothing is rewarded with color, sound
  *    or motion: a met goal is one sentence and one filled square.
  * 2. Nothing shames a broken run. The grid shows the last 30 days, not "you
  *    missed 9 days". A run that ended reads "best 11 days", never "streak lost".
- * 3. The only colour is ink and the one green the rest of the app uses, as a
+ * 3. The only color is ink and the one green the rest of the app uses, as a
  *    hairline or a 6% tint. No neon contribution chart.
  */
 const DAY_LETTER = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
@@ -954,7 +1407,7 @@ function StreakLedger({
     <div className="mt-4 border-y border-rule">
       {/* ------------------------------------------ figures + goal meter */}
       <div className="flex flex-col gap-4 py-4 md:flex-row md:items-start md:gap-8">
-        <dl className="grid min-w-0 grid-cols-2 shrink-0 gap-x-6 gap-y-3 sm:grid-cols-4 md:w-[300px]">
+        <dl className="grid min-w-0 shrink-0 grid-cols-2 gap-x-7 gap-y-3 sm:grid-cols-4">
           <div className="min-w-0">
             <dt className="label">Streak</dt>
             <dd className="mt-0.5 font-serif text-[26px] leading-none font-medium text-ink tabular-nums">
@@ -980,7 +1433,7 @@ function StreakLedger({
             </dd>
           </div>
           <div className="min-w-0">
-            <dt className="label">Seven-day accuracy</dt>
+            <dt className="label whitespace-nowrap">Accuracy, 7 days</dt>
             <dd className="mt-0.5 font-serif text-[26px] leading-none font-medium text-ink tabular-nums">
               {accuracy7d === null ? '—' : `${accuracy7d}%`}
             </dd>
@@ -1132,7 +1585,7 @@ function StreakLedger({
                 className={`grid size-[22px] place-items-center font-sans text-[9px] leading-none tabular-nums sm:size-[25px] sm:text-[10px] ${
                   SQUARE[level]
                 } ${isToday ? 'outline outline-1 outline-offset-1 outline-forest/60' : ''} ${
-                  d.reviews === 0 ? 'text-ink-4/70' : level >= 2 ? 'text-paper-2' : 'text-ink-2'
+                  d.reviews === 0 ? 'text-ink-4' : level >= 2 ? 'text-paper-2' : 'text-ink'
                 }`}
               >
                 {weekdayOf(d.date)}
@@ -1150,7 +1603,10 @@ function StreakLedger({
   )
 }
 
-/** Five steps of ink, from nothing to the daily goal and past it. */
+/**
+ * Four steps of ink: nothing, under half the goal, half or more, goal met.
+ * The green is the app's own forest, stepped by opacity — never a third hue.
+ */
 const SQUARE = [
   'bg-paper-2 ring-1 ring-inset ring-rule',
   'bg-forest/20',
@@ -1311,16 +1767,25 @@ function Onboarding({
                     </p>
                     <p className="mt-1 font-serif text-[14.5px] leading-[1.6] text-ink-2">{o.summary}</p>
                   </div>
+                  {/* The study page is the first stop here too: this is the
+                      sheet a brand-new reader sees, so the opening page — plan,
+                      main line, one paragraph of why — is the gentler landing
+                      than a queue of questions about positions. */}
                   <div className="flex shrink-0 items-center gap-4 sm:pt-1">
-                    <Link to={`/drill/${o.id}`} onClick={onFinish} className="btn-primary !min-h-8 !py-1">
-                      Start
-                    </Link>
                     <Link
                       to={`/opening/${o.id}`}
                       onClick={onFinish}
+                      data-open-for={o.id}
+                      className="btn-primary !min-h-8 !py-1"
+                    >
+                      Open
+                    </Link>
+                    <Link
+                      to={`/drill/${o.id}`}
+                      onClick={onFinish}
                       className="font-sans text-[13px] text-ink-2 underline underline-offset-2"
                     >
-                      What it is
+                      Drill
                     </Link>
                   </div>
                 </li>
@@ -1352,11 +1817,12 @@ function Onboarding({
           <div className="order-1 flex w-full flex-col gap-2 sm:order-2 sm:ml-auto sm:w-auto sm:flex-row">
             {top && (
               <Link
-                to={`/drill/${top.id}`}
+                to={`/opening/${top.id}`}
                 onClick={onFinish}
+                data-open-for={top.id}
                 className="btn-primary !min-h-11 w-full px-5 sm:w-auto"
               >
-                Start with the {top.name}
+                Open the {top.name}
               </Link>
             )}
             <Link to="/library" onClick={onFinish} className="btn-ghost !min-h-11 w-full sm:w-auto">

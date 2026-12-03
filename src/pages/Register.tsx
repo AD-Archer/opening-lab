@@ -10,6 +10,7 @@ import { useId, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Spinner } from '../components/ui'
+import { PAGE_SEO, Seo } from '../components/Seo'
 import { ApiError } from '../lib/api'
 import { describeAuthError, useAuth } from '../lib/auth-context'
 import type { User } from '../lib/auth-types'
@@ -209,6 +210,7 @@ export default function Register(): JSX.Element {
 
   return (
     <div className="flex min-h-full flex-col">
+      <Seo {...PAGE_SEO.register} />
       <header className="border-b border-rule-2">
         <div className="sheet flex items-center justify-between gap-4 py-3 md:py-4">
           <Link

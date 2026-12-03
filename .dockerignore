@@ -1,0 +1,61 @@
+# Keep the build context small and the image reproducible.
+#
+# The Dockerfile copies exactly what it needs (package files, tsconfig,
+# vite.config, index.html, public/, src/, server/), so anything not on that list
+# is only costing context upload time. These exclusions also make sure a local
+# `node_modules` compiled on the host can never leak into a Linux image.
+
+# Dependencies and build output — reinstalled and rebuilt inside the image.
+node_modules
+dist
+.vite
+*.tsbuildinfo
+
+# Local database and migration scratch. State belongs in Postgres, never in an
+# image layer.
+data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+backups
+
+# Secrets. `.env.example` is documentation and is allowed through; everything
+# else that could hold a real secret is not.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Repo furniture: history, docs, screenshots, agent scratch.
+.git
+.gitignore
+.github
+.research
+*.md
+!README.md
+screenshots
+docs
+.tmp
+tmp
+
+# Test and verification scripts are not needed at runtime, and the headless
+# browser checks would drag in nothing useful.
+scripts
+
+# Editor / OS noise.
+.DS_Store
+*.swp
+*.log
+npm-debug.log*
+
+# Docker files themselves.
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Justfile, CI and the agent tooling in the repo root.
+justfile

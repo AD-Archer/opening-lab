@@ -77,8 +77,14 @@
       No WebSite/SearchAction: the only search in the app is the library filter
       behind sign-in, and it has no public, URL-addressable result page. Claiming
       a site search that a crawler cannot reach would be a false claim.
+
+      `data-seo-static` is how src/components/Seo.tsx finds this block again: a
+      route with its own graph rewrites this element in place (never adds a
+      second block) and puts this graph back on unmount. The copy of the graph in
+      Seo.tsx's APP_GRAPH is the same object — keep the two in step by hand, or
+      grep for `SoftwareApplication` when either changes.
     -->
-    <script type="application/ld+json">
+    <script type="application/ld+json" data-seo-static>
       {
         "@context": "https://schema.org",
         "@graph": [
